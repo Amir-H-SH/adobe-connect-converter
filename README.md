@@ -1,6 +1,6 @@
 # Adobe Connect Downloader & Converter (v2.0)
 
-A cross-platform Python desktop & CLI tool that downloads and converts recorded Adobe Connect classes (versions **9 through 11.2+**) into synchronized **MP4** videos or **MP3** audio files—including **PDF slides**, **Adobe Presenter PowerPoint presentations**, **live Whiteboard annotations**, **screenshare streams**, and **multi-part Pause/Resume sessions** longer than 1 hour.
+A cross-platform Python desktop & CLI tool that downloads and converts recorded Adobe Connect classes (versions **9 through 11.2+**) into synchronized **MP4** videos or **MP3** audio files—including **PDF slides**, **Adobe Presenter PowerPoint presentations**, **anti-aliased Whiteboard annotations**, **screenshare streams**, and **multi-part Pause/Resume sessions** longer than 1 hour.
 
 ---
 
@@ -13,12 +13,12 @@ A cross-platform Python desktop & CLI tool that downloads and converts recorded 
 - **Synchronized Slide & Whiteboard Reconstruction**
   - **PDF presentations (`pdf2swf`):** Downloads the original PDF, tracks scrolled viewport midpoints (`tPgNum`/`bPgNum`/`tPgPct`/`bPgPct`) and rotations, and renders crisp frames via `pypdfium2`.
   - **PowerPoint presentations (`producer-hybrid`):** Parses Adobe Presenter `Project.js` (`projectdata` `dy*` affine layers and Captivate `cp.D` layouts) and composites slide layers pixel-accurately via `Pillow`.
-  - **Whiteboard drawings (`setWBSo` / `set_WB_So_*`):** Renders live instructor annotations (`pencil`, `highlighter`, `line`, `arrow`, `rect`, `ellipse`, `text`) and erasures synchronized with audio.
-  - **Original Asset Export:** Optionally saves the original lecture PDF/PPTX files into `<output_name>_assets/`.
+  - **Whiteboard drawings (`setWBSo` / `set_WB_So_*`):** Renders live instructor annotations (`pencil`, `highlighter`, `line`, `arrow`, `rect`, `ellipse`, `text`) and erasures with 2x supersampled anti-aliasing (SSAA).
+  - **Smart Output Organization:** Defaults to `Desktop/Adobe Connect Downloads`. Single-file outputs are saved directly as `<name>.mp4` / `<name>.mp3`; when original PDF/PPTX slides or archives are exported alongside the video, everything is automatically bundled inside `<name>/`.
 - **Pause/Resume Timeline Compaction**
   - Automatically merges multiple `FtContent*` pod streams from paused/resumed recordings using global session timestamps and removes dead-air pause gaps so output duration matches the Adobe Connect web player.
 - **Desktop GUI & Full CLI**
-  - Modern Fluent-themed Tkinter desktop app (`sv_ttk`) with dark/light toggle, Drag & Drop queue (`tkinterdnd2`), universal `Ctrl+C/V/X/A` support across English & Persian keyboard layouts, and instant cancellation.
+  - Modern Fluent-themed Tkinter desktop app (`sv_ttk`) with separate **Download from URL** and **Local ZIP / Folder** tabs, dark/light toggle, Drag & Drop queue (`tkinterdnd2`), automatic class title detection from the recording page, color-coded activity log, Linux Persian BiDi shaping (`bidi_ui.py`), universal `Ctrl+C/V/X/A` across English & Persian keyboards, and instant cancellation.
   - Scriptable CLI supporting single URLs, local ZIPs, directories, and `.txt` batch files.
 
 ---
@@ -30,15 +30,16 @@ adobe-connect-converter/
 ├── main.py                        # Unified entry point (GUI when no args, CLI otherwise)
 ├── ac_converter/
 │   ├── models.py                  # Shared dataclasses (SessionMeta, SessionTimeline, JobConfig, ...)
-│   ├── url_parser.py              # URL normalization & launch-page metadata/auth extraction
+│   ├── url_parser.py              # URL normalization, page title & launch-page auth extraction
 │   ├── downloader_zip.py          # Direct HTTP ZIP downloader with access-error diagnosis
 │   ├── downloader_rtmp.py         # Pure-Python RTMPS/AMF0 client, FLV muxer, >1h resumption
 │   ├── timeline.py                # Unified audio/video/slide/whiteboard timeline + Pause compaction
 │   ├── asset_fetcher.py           # PDF & Adobe Presenter HTML5 slide downloader
-│   ├── slide_renderer.py          # Cached PDF/PPTX + Whiteboard frame renderer & FFmpeg concat builder
+│   ├── slide_renderer.py          # Cached PDF/PPTX + SSAA Whiteboard renderer & FFmpeg concat builder
 │   ├── composer.py                # FFmpeg filter_complex builder (slides + screenshare + audio mix)
-│   ├── engine.py                  # High-level ConversionEngine orchestrator with cancellation
+│   ├── engine.py                  # High-level ConversionEngine orchestrator with smart bundling
 │   ├── cli.py                     # Command-line interface
+│   ├── bidi_ui.py                 # Lightweight Persian/Arabic contextual shaper & BiDi helper (Linux Tk)
 │   └── ui/app.py                  # Desktop GUI (Tkinter + sv_ttk + Drag & Drop)
 ├── scripts/build_exe.py           # Standalone PyInstaller build script
 └── tests/                         # Unit & local-socket integration test suite
@@ -73,24 +74,24 @@ python3 main.py
 
 ### 2. Command-Line Interface (CLI)
 
-Download and render a recorded class directly from its browser URL (copy the full URL including `?session=...` after opening the recording from your LMS):
+Copy the full recording URL (including `?session=...`) from your browser address bar after opening the class from your LMS:
 
 ```bash
-# Auto mode (tries ZIP, falls back to RTMPS automatically)
-python3 main.py "https://online.example.edu/p123456/?page=m&session=YOUR_SESSION" -o ./downloads -n lecture_01
+# Auto mode (tries ZIP, falls back to RTMPS automatically; auto-detects class title)
+python3 main.py "https://online.example.edu/p123456/?page=m&session=YOUR_SESSION"
 
-# Direct RTMPS mode at 1080p
-python3 main.py "https://online.example.edu/p123456/?page=m&session=YOUR_SESSION" -m rtmps -q 1080p -n lecture_01
+# Direct RTMPS mode at 1080p with custom name and output folder
+python3 main.py "https://online.example.edu/p123456/?page=m&session=YOUR_SESSION" -m rtmps -q 1080p -o ./downloads -n lecture_01
 
 # Audio-only MP3 export
-python3 main.py "https://online.example.edu/p123456/?page=m&session=YOUR_SESSION" -f mp3 -n lecture_01_audio
+python3 main.py "https://online.example.edu/p123456/?page=m&session=YOUR_SESSION" -f mp3
 
 # Convert a local ZIP archive or downloaded work folder
-python3 main.py ./meeting.zip -o ./downloads
-python3 main.py ./debug_session -o ./downloads -n class_local
+python3 main.py ./meeting.zip
+python3 main.py ./debug_session -n class_local
 
 # Batch process a list of URLs/paths from a text file
-python3 main.py -b urls.txt -o ./downloads -m rtmps
+python3 main.py -b urls.txt -m rtmps
 ```
 
 Run `python3 main.py --help` to view all CLI flags.
@@ -118,6 +119,19 @@ python3 scripts/build_exe.py --ffmpeg ./ffmpeg.exe
 ```
 
 The built binary will appear in `dist/AdobeConnectConverter` (or `dist/AdobeConnectConverter.exe` on Windows).
+
+---
+
+## Roadmap (Next Releases)
+
+- **Webcam video (`cameraVoip` video + `FtStage`):** Picture-in-Picture overlay during slides/screenshare or full-frame when no share pod is active.
+- **Laser pointer tracking (`setPointerSo`):** Animated pointer overlay synchronized with slide narration.
+- **Whiteboard Persian text rendering:** System/bundled TTF font + BiDi shaping for `type: "text"` annotations.
+- **PDF zoom & viewport cropping:** Follow instructor zoom/pan (`zmR`, `tLOff`, `tPgPct`) instead of always fitting the full page.
+- **ZIP-mode slide reconstruction:** Parse `ftcontent*.xml` from local `meeting.zip` archives.
+- **Chat & File Share extraction:** Export `FtChat` transcripts (`.txt` / `.srt`) and `FtFileShare` attachments.
+- **Multi-pod layout switching & post-recording edits (`indexstream`):** Support switching between multiple Share pods and server-side trimmed recordings.
+- **Persistent GUI settings & GitHub Actions release builds.**
 
 ---
 
