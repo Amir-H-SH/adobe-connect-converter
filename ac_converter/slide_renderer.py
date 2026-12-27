@@ -107,6 +107,21 @@ def render_presenter_slide(
     base_h = max(1, slide_asset.height or height)
     composed = Image.new("RGBA", (base_w, base_h), (255, 255, 255, 255))
 
+    def _blend_layer(canvas_rgba: Image.Image, layer_rgba: Image.Image, bx: int, by: int) -> None:
+        """Alpha-composite `layer_rgba` onto `canvas_rgba` even when (bx, by) is negative or extends off-canvas."""
+        cw, ch = canvas_rgba.size
+        lw, lh = layer_rgba.size
+        src_x0 = max(0, -bx)
+        src_y0 = max(0, -by)
+        dst_x0 = max(0, bx)
+        dst_y0 = max(0, by)
+        copy_w = min(lw - src_x0, cw - dst_x0)
+        copy_h = min(lh - src_y0, ch - dst_y0)
+        if copy_w <= 0 or copy_h <= 0:
+            return
+        cropped = layer_rgba.crop((src_x0, src_y0, src_x0 + copy_w, src_y0 + copy_h))
+        canvas_rgba.alpha_composite(cropped, dest=(dst_x0, dst_y0))
+
     for idx, img_path in enumerate(slide_asset.image_paths):
         box = slide_asset.layer_boxes[idx] if idx < len(slide_asset.layer_boxes) else None
         try:
@@ -117,7 +132,7 @@ def render_presenter_slide(
                     if bw > 0 and bh > 0:
                         if layer.size != (bw, bh):
                             layer = layer.resize((bw, bh), Image.Resampling.LANCZOS)
-                        composed.alpha_composite(layer, dest=(max(0, bx), max(0, by)))
+                        _blend_layer(composed, layer, bx, by)
                         continue
                 # Full-slide layer without explicit box
                 if layer.size != (base_w, base_h):

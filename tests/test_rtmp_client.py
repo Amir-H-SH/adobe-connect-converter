@@ -161,6 +161,14 @@ class TestRTMPClient(unittest.TestCase):
                                     "contentW": 960,
                                     "contentH": 550,
                                 },
+                            },
+                            "oldValue": {
+                                "ctID": 8.0,
+                                "documentDescriptor": {
+                                    "theName": "stale_old.pptx",
+                                    "theType": "producer-hybrid",
+                                    "playbackFileNameHTMLClient": "/_a7/stale_old/default/viewer.swf",
+                                },
                             }
                         },
                     },
@@ -176,6 +184,7 @@ class TestRTMPClient(unittest.TestCase):
         self.assertIn("8", contents)
         self.assertEqual(contents["8"].content_type, "producer-hybrid")
         self.assertEqual(contents["8"].total_slides, 13)
+        self.assertEqual(contents["8"].name, "slides.pptx")
 
     def test_end_to_end_mock_rtmp_download_with_pod_stream(self) -> None:
         ready = threading.Event()

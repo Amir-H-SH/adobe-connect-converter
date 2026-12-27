@@ -864,48 +864,50 @@ def extract_session_entities(
                     if key and key not in pod_map:
                         pod_map[key] = PodStreamInfo(file_name=key, pod_type=ptype)
 
-            # 3. Discover PDF/PPTX content assets from setContentSo
-            if "documentDescriptor" in d and isinstance(d["documentDescriptor"], dict):
-                ct_raw = d.get("ctID")
-                ct_id = str(int(ct_raw)) if isinstance(ct_raw, (int, float)) else str(ct_raw or "")
-                if not ct_id:
-                    continue
-                desc = d["documentDescriptor"]
-                existing = contents.get(ct_id) or ContentAsset(ct_id=ct_id)
-                if desc.get("theName"):
-                    existing.name = str(desc["theName"])
-                if desc.get("theType"):
-                    existing.content_type = str(desc["theType"])
-                if desc.get("contentOutputPath"):
-                    existing.content_output_path = str(desc["contentOutputPath"])
-                if desc.get("playbackContentOutputPath"):
-                    existing.playback_output_path = str(desc["playbackContentOutputPath"])
-                if desc.get("playbackFileNameHTMLClient"):
-                    existing.playback_file_html = str(desc["playbackFileNameHTMLClient"])
-                elif desc.get("playbackFileName"):
-                    existing.playback_file_html = str(desc["playbackFileName"])
-                elif desc.get("theUrl") and not existing.playback_file_html:
-                    existing.playback_file_html = str(desc["theUrl"])
-                if desc.get("downloadUrl"):
-                    existing.download_url = str(desc["downloadUrl"])
-                if desc.get("scoID"):
-                    existing.sco_id = str(desc["scoID"])
-                if desc.get("totalSlides"):
-                    try:
-                        existing.total_slides = int(float(desc["totalSlides"]))
-                    except (TypeError, ValueError):
-                        pass
-                if desc.get("contentW"):
-                    try:
-                        existing.width = int(float(desc["contentW"]))
-                    except (TypeError, ValueError):
-                        pass
-                if desc.get("contentH"):
-                    try:
-                        existing.height = int(float(desc["contentH"]))
-                    except (TypeError, ValueError):
-                        pass
-                contents[ct_id] = existing
+            # 3. Discover PDF/PPTX content assets from setContentSo (ONLY newValue, never oldValue)
+            if "newValue" in d and isinstance(d["newValue"], dict):
+                nv = d["newValue"]
+                desc = nv.get("documentDescriptor")
+                if isinstance(desc, dict):
+                    ct_raw = nv.get("ctID")
+                    ct_id = str(int(ct_raw)) if isinstance(ct_raw, (int, float)) else str(ct_raw or "")
+                    if not ct_id:
+                        continue
+                    existing = contents.get(ct_id) or ContentAsset(ct_id=ct_id)
+                    if desc.get("theName"):
+                        existing.name = str(desc["theName"])
+                    if desc.get("theType"):
+                        existing.content_type = str(desc["theType"])
+                    if desc.get("contentOutputPath"):
+                        existing.content_output_path = str(desc["contentOutputPath"])
+                    if desc.get("playbackContentOutputPath"):
+                        existing.playback_output_path = str(desc["playbackContentOutputPath"])
+                    if desc.get("playbackFileNameHTMLClient"):
+                        existing.playback_file_html = str(desc["playbackFileNameHTMLClient"])
+                    elif desc.get("playbackFileName"):
+                        existing.playback_file_html = str(desc["playbackFileName"])
+                    elif desc.get("theUrl") and not existing.playback_file_html:
+                        existing.playback_file_html = str(desc["theUrl"])
+                    if desc.get("downloadUrl"):
+                        existing.download_url = str(desc["downloadUrl"])
+                    if desc.get("scoID"):
+                        existing.sco_id = str(desc["scoID"])
+                    if desc.get("totalSlides"):
+                        try:
+                            existing.total_slides = int(float(desc["totalSlides"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if desc.get("contentW"):
+                        try:
+                            existing.width = int(float(desc["contentW"]))
+                        except (TypeError, ValueError):
+                            pass
+                    if desc.get("contentH"):
+                        try:
+                            existing.height = int(float(desc["contentH"]))
+                        except (TypeError, ValueError):
+                            pass
+                    contents[ct_id] = existing
 
         # Fallback regex only for strict _X_Y stems if StreamManager structure differed
         if not media_map and ("cameraVoip_" in flat_hint or "screenshare_" in flat_hint):

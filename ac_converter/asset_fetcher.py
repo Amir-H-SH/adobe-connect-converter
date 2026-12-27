@@ -17,6 +17,7 @@ from .models import ContentAsset, FetchedAssets, PresenterSlideAsset, SessionMet
 from .url_parser import sanitize_filename
 
 PDF_MAGIC = b"%PDF-"
+IMAGE_MAGICS = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"RIFF")
 IGNORED_PRESENTER_IMAGES = {
     "slidetemp.png",
     "desktop.png",
@@ -25,6 +26,7 @@ IGNORED_PRESENTER_IMAGES = {
     "spinner_800x600px_light.gif",
 }
 HA_IMAGE_RE = re.compile(r"(?:data/resources/)?ha/([A-Za-z0-9_.-]+\.(?:png|jpe?g))", re.IGNORECASE)
+FORM_ACTION_RE = re.compile(r'<form\b[^>]*\baction=["\']([^"\']+)["\']', re.IGNORECASE)
 
 
 class AssetFetchCancelledError(Exception):
@@ -83,12 +85,82 @@ def _strip_account_prefix(path: str) -> str:
     return re.sub(r"^/_a\d+/", "/", path)
 
 
-def build_pdf_candidate_urls(asset: ContentAsset, meta: SessionMeta) -> list[str]:
-    """Return prioritized HTTPS URLs to fetch a PDF presentation."""
-    base = f"https://{meta.host}"
-    ticket_q = f"pdfhtmlclientrecording=true&ticket={urllib.parse.quote(meta.ticket)}" if meta.ticket else "pdfhtmlclientrecording=true"
+def _with_auth_query(url: str, meta: SessionMeta, extra_params: list[tuple[str, str]] | None = None) -> str:
+    """Append extra query parameters plus session/ticket if not already present."""
+    parsed = urllib.parse.urlsplit(url)
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    existing_keys = {k.lower() for k, _ in pairs}
 
+    if extra_params:
+        for k, v in extra_params:
+            if k.lower() not in existing_keys:
+                pairs.append((k, v))
+                existing_keys.add(k.lower())
+
+    if meta.session_token and "session" not in existing_keys:
+        pairs.append(("session", meta.session_token))
+        existing_keys.add("session")
+    elif meta.ticket and "ticket" not in existing_keys:
+        pairs.append(("ticket", meta.ticket))
+
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(pairs), "")
+    )
+
+
+def _extract_source_dir_and_name(asset: ContentAsset) -> tuple[str, str]:
+    """Derive (`/ _a7/<id>/source/`, filename) from downloadUrl or contentOutputPath."""
+    source_dir = ""
+    file_name = asset.name.strip()
+
+    if asset.download_url:
+        parsed = urllib.parse.urlsplit(asset.download_url)
+        q = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        if q.get("download-url"):
+            source_dir = q["download-url"].strip()
+        if q.get("name"):
+            file_name = q["name"].strip()
+
+    if not source_dir and asset.content_output_path:
+        p = asset.content_output_path.strip()
+        if "/default" in p:
+            source_dir = re.sub(r"/default/?$", "/source/", p)
+        else:
+            source_dir = p.rstrip("/") + "/source/"
+
+    if source_dir:
+        if not source_dir.startswith("/"):
+            source_dir = "/" + source_dir
+        if not source_dir.endswith("/"):
+            source_dir = source_dir + "/"
+
+    return source_dir, file_name
+
+
+def build_pdf_candidate_urls(asset: ContentAsset, meta: SessionMeta) -> list[str]:
+    """
+    Return prioritized HTTPS URLs to fetch a PDF presentation.
+    Priority 1: Direct `/source/<filename>` and `/source/?download=true` (works on AC 11.2+ LMS).
+    Priority 2: `connect.pdf` from playback/content output directories.
+    Priority 3: Original `download_url` wrapper (auto-followed in fetch_pdf_asset if HTML form).
+    """
+    base = f"https://{meta.host}"
     candidates: list[str] = []
+
+    # Priority 1: Direct /source/ URLs (verified working with application/pdf on AC 11.2+)
+    source_dir, file_name = _extract_source_dir_and_name(asset)
+    if source_dir:
+        encoded_name = urllib.parse.quote(file_name) if file_name else ""
+        for dir_variant in (source_dir, _strip_account_prefix(source_dir)):
+            if encoded_name:
+                candidates.append(
+                    _with_auth_query(f"{base}{dir_variant}{encoded_name}", meta, [("download", "true")])
+                )
+            candidates.append(
+                _with_auth_query(f"{base}{dir_variant}", meta, [("download", "true")])
+            )
+
+    # Priority 2: playback/content connect.pdf
     for raw_dir in (asset.playback_output_path, asset.content_output_path):
         d = (raw_dir or "").strip()
         if not d:
@@ -98,17 +170,21 @@ def build_pdf_candidate_urls(asset: ContentAsset, meta: SessionMeta) -> list[str
         if not d.endswith("/"):
             d = d + "/"
         for path_variant in (d, _strip_account_prefix(d)):
-            candidates.append(f"{base}{path_variant}connect.pdf?{ticket_q}")
-            candidates.append(f"{base}{path_variant}connect.pdf")
+            candidates.append(
+                _with_auth_query(
+                    f"{base}{path_variant}connect.pdf",
+                    meta,
+                    [("pdfhtmlclientrecording", "true")],
+                )
+            )
+            candidates.append(_with_auth_query(f"{base}{path_variant}connect.pdf", meta))
 
+    # Priority 3: /system/download wrapper
     if asset.download_url:
         dl = asset.download_url.strip()
         if not dl.startswith("http"):
             dl = f"{base}{'' if dl.startswith('/') else '/'}{dl}"
-        if meta.ticket and "ticket=" not in dl.lower():
-            sep = "&" if "?" in dl else "?"
-            candidates.append(f"{dl}{sep}ticket={urllib.parse.quote(meta.ticket)}")
-        candidates.append(dl)
+        candidates.append(_with_auth_query(dl, meta))
 
     return list(dict.fromkeys(candidates))
 
@@ -135,8 +211,153 @@ def build_presenter_base_urls(asset: ContentAsset, meta: SessionMeta) -> list[st
     return list(dict.fromkeys(dirs))
 
 
+# ==========================================
+# Adobe Presenter Project.js Parsers
+# ==========================================
+
+def _extract_balanced_block(text: str, open_brace_idx: int) -> tuple[str, int]:
+    """Extract a `{ ... }` JS object slice starting at `open_brace_idx`, ignoring braces in strings."""
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    n = len(text)
+
+    for i in range(open_brace_idx, n):
+        ch = text[i]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+
+        if ch in ("'", '"'):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_idx : i + 1], i + 1
+
+    return text[open_brace_idx:], n
+
+
+def _parse_projectdata_dy_slides(
+    js_text: str,
+    default_width: int = 960,
+    default_height: int = 540,
+    expected_slides: int = 0,
+) -> dict[int, tuple[int, int, list[tuple[str, tuple[int, int, int, int] | None]]]]:
+    """
+    Parse Adobe Presenter 11 HTML5 `var projectdata = { dy256: {...}, dy258: {...}, ... }` format.
+    Each `dy<N>` block (with N < 10000; N >= 10000 are master/layout slides) contains:
+      - canvas size `de` x `df` (e.g. 960 x 540)
+      - image table `pxi_: [{ca:10018, bu:1080, bv:730, ip_:'hash.jpg'}, ...]`
+      - draw items with `bk:[{..., ca:10018, cb:[sx, sy, 0, 0, tx, ty]}]` and `bw:[x1, y1, x2, y2]`
+    """
+    if "pxi_" not in js_text or "projectdata" not in js_text:
+        return {}
+
+    dy_entries: list[tuple[int, str]] = []
+    for m in re.finditer(r"(?:^|[,{\s])dy(\d+)\s*:\s*\{", js_text):
+        dy_num = int(m.group(1))
+        brace_idx = m.end() - 1
+        block, _ = _extract_balanced_block(js_text, brace_idx)
+        # Only keep blocks that actually define slide content (`pxi_` or `de:`)
+        if "pxi_" in block or "de:" in block:
+            dy_entries.append((dy_num, block))
+
+    if not dy_entries:
+        return {}
+
+    # Filter out master/layout slides (dy10001+, dy20001+) when normal slides exist
+    normal_slides = [(num, blk) for num, blk in dy_entries if num < 10000]
+    selected_slides = normal_slides if normal_slides else dy_entries
+    if expected_slides > 0 and len(selected_slides) > expected_slides:
+        selected_slides = selected_slides[:expected_slides]
+
+    pxi_item_re = re.compile(
+        r"ca\s*:\s*(\d+)\s*,\s*bu\s*:\s*([0-9.]+)\s*,\s*bv\s*:\s*([0-9.]+)\s*,\s*ip_\s*:\s*['\"]([^'\"]+)['\"]"
+    )
+    # Match draw items with `ca` and `cb:[sx,sy,sh1,sh2,tx,ty]`
+    draw_cb_re = re.compile(
+        r"ca\s*:\s*(\d+)\s*,\s*cb\s*:\s*\[\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\]"
+    )
+    # Fallback draw item with `bw:[x1,y1,x2,y2]` followed by `ca:<id>`
+    draw_bw_re = re.compile(
+        r"bw\s*:\s*\[\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*,\s*([-0-9.]+)\s*\][^{}]{0,120}?ca\s*:\s*(\d+)"
+    )
+
+    result: dict[int, tuple[int, int, list[tuple[str, tuple[int, int, int, int] | None]]]] = {}
+
+    for slide_idx, (_dy_num, block) in enumerate(selected_slides):
+        m_de = re.search(r"\bde\s*:\s*(\d+)", block)
+        m_df = re.search(r"\bdf\s*:\s*(\d+)", block)
+        sw = int(m_de.group(1)) if m_de else default_width
+        sh = int(m_df.group(1)) if m_df else default_height
+
+        pxi_map: dict[int, tuple[str, float, float]] = {}
+        for pm in pxi_item_re.finditer(block):
+            ca_id = int(pm.group(1))
+            bu = float(pm.group(2))
+            bv = float(pm.group(3))
+            ip_name = pm.group(4).strip()
+            if ip_name.lower() not in IGNORED_PRESENTER_IMAGES:
+                pxi_map[ca_id] = (ip_name, bu, bv)
+
+        layers: list[tuple[str, tuple[int, int, int, int] | None]] = []
+        seen_layers: set[tuple[str, tuple[int, int, int, int] | None]] = set()
+
+        # Primary: exact affine matrix `cb` gives pixel-accurate position & scale
+        for dm in draw_cb_re.finditer(block):
+            ca_id = int(dm.group(1))
+            if ca_id not in pxi_map:
+                continue
+            ip_name, bu, bv = pxi_map[ca_id]
+            sx = abs(float(dm.group(2)))
+            sy = abs(float(dm.group(3)))
+            tx = float(dm.group(6))
+            ty = float(dm.group(7))
+            w = max(1, int(round(bu * sx)))
+            h = max(1, int(round(bv * sy)))
+            box = (int(round(tx)), int(round(ty)), w, h)
+            entry = (ip_name, box)
+            if entry not in seen_layers:
+                seen_layers.add(entry)
+                layers.append(entry)
+
+        # Secondary: bounding box `bw` if `cb` was absent
+        if not layers:
+            for bm in draw_bw_re.finditer(block):
+                ca_id = int(bm.group(5))
+                if ca_id not in pxi_map:
+                    continue
+                ip_name, _bu, _bv = pxi_map[ca_id]
+                x1, y1, x2, y2 = (float(bm.group(i)) for i in (1, 2, 3, 4))
+                w = max(1, int(round(x2 - x1)))
+                h = max(1, int(round(y2 - y1)))
+                box = (int(round(x1)), int(round(y1)), w, h)
+                entry = (ip_name, box)
+                if entry not in seen_layers:
+                    seen_layers.add(entry)
+                    layers.append(entry)
+
+        # Last fallback within slide: use pxi_ entries directly
+        if not layers and pxi_map:
+            for ip_name, _bu, _bv in pxi_map.values():
+                layers.append((ip_name, None))
+
+        if layers:
+            result[slide_idx] = (sw, sh, layers)
+
+    return result
+
+
 def _extract_json_object_from_js(js_text: str) -> dict[str, Any] | None:
-    """Attempt to extract a top-level JSON object from Adobe Presenter Project.js."""
+    """Attempt to extract a top-level JSON object from Adobe Presenter/Captivate Project.js."""
     stripped = js_text.strip()
     if stripped.startswith("{"):
         try:
@@ -146,7 +367,6 @@ def _extract_json_object_from_js(js_text: str) -> dict[str, Any] | None:
         except Exception:
             pass
 
-    # Common wrapper: `cp.D = {...};` or `var prData = {...};`
     first_brace = stripped.find("{")
     last_brace = stripped.rfind("}")
     if first_brace != -1 and last_brace > first_brace:
@@ -161,10 +381,9 @@ def _extract_json_object_from_js(js_text: str) -> dict[str, Any] | None:
 
 
 def _parse_box(obj: dict[str, Any]) -> tuple[int, int, int, int] | None:
-    """Extract (x, y, w, h) bounding box from a Presenter/Captivate layer dict if present."""
+    """Extract (x, y, w, h) bounding box from a Captivate/Presenter layer dict if present."""
     b = obj.get("b")
     if isinstance(b, list) and len(b) == 4 and all(isinstance(v, (int, float)) for v in b):
-        # Captivate/Presenter `b` is [x1, y1, x2, y2]
         x1, y1, x2, y2 = (int(round(v)) for v in b)
         if x2 > x1 and y2 > y1:
             return (x1, y1, x2 - x1, y2 - y1)
@@ -191,7 +410,6 @@ def _collect_ha_images_from_obj(obj: Any) -> list[tuple[str, tuple[int, int, int
                 found.append((fn, parent_box))
         elif isinstance(node, dict):
             box = _parse_box(node) or parent_box
-            # Prioritize background (`bg` / `ip` / `src`) before child items
             priority_keys = ("bg", "background", "ip", "img", "src", "image")
             for k in priority_keys:
                 if k in node:
@@ -218,9 +436,20 @@ def parse_presenter_project_js(
       slide_index (0-based) -> (width, height, [(image_filename, optional_box), ...])
 
     Supports:
-      1. Structured Captivate/Presenter JSON (`cp.D` with `project.sh/sw` and `Slide\d+` or `slides` list)
-      2. Regex fallback grouping `Slide\d+` sections and `ha/<hash>.jpg|png` assets.
+      1. Adobe Presenter 11 `var projectdata = { dy256: { pxi_:[...], bk:[{ca, cb}] } }`
+      2. Structured Captivate/Presenter JSON (`cp.D` with `Slide<N>` or `slides` list)
+      3. Regex fallback grouping `Slide<N>` sections and `ha/<hash>.jpg|png` assets.
     """
+    # Format 1: Adobe Presenter 11 `projectdata` with `dy<N>` + `pxi_`
+    dy_parsed = _parse_projectdata_dy_slides(
+        js_text,
+        default_width=default_width,
+        default_height=default_height,
+        expected_slides=expected_slides,
+    )
+    if dy_parsed:
+        return dy_parsed
+
     result: dict[int, tuple[int, int, list[tuple[str, tuple[int, int, int, int] | None]]]] = {}
     parsed = _extract_json_object_from_js(js_text)
 
@@ -229,7 +458,6 @@ def parse_presenter_project_js(
         sw = int(proj.get("sw") or proj.get("w") or default_width)
         sh = int(proj.get("sh") or proj.get("h") or default_height)
 
-        # Format A: `slides` list of slide objects
         slides_list = parsed.get("slides") or proj.get("slides")
         if isinstance(slides_list, list) and slides_list:
             for idx, slide_obj in enumerate(slides_list):
@@ -239,13 +467,12 @@ def parse_presenter_project_js(
                 if imgs:
                     result[idx] = (sw, sh, imgs)
 
-        # Format B: Top-level `Slide<N>` keys (Adobe Presenter / Captivate `cp.D` format)
         if not result:
             slide_keys = [
                 k for k in parsed.keys()
                 if re.match(r"^Slide\d+$", str(k), re.IGNORECASE)
             ]
-            # Sort by numeric slide id or explicit `id` / `si` / `index`
+
             def _slide_sort_key(k: str) -> int:
                 obj = parsed.get(k)
                 if isinstance(obj, dict):
@@ -259,13 +486,16 @@ def parse_presenter_project_js(
             for idx, sk in enumerate(slide_keys):
                 sobj = parsed[sk]
                 imgs = _collect_ha_images_from_obj(sobj)
-                # Also resolve child item references listed in `si` / `items` pointing to top-level keys
                 if isinstance(sobj, dict):
                     for list_key in ("si", "items", "c", "children"):
                         refs = sobj.get(list_key)
                         if isinstance(refs, list):
                             for ref in refs:
-                                ref_name = ref.get("n") if isinstance(ref, dict) else (ref if isinstance(ref, str) else None)
+                                ref_name = (
+                                    ref.get("n")
+                                    if isinstance(ref, dict)
+                                    else (ref if isinstance(ref, str) else None)
+                                )
                                 if ref_name and ref_name in parsed:
                                     for fn, bx in _collect_ha_images_from_obj(parsed[ref_name]):
                                         if all(existing[0] != fn for existing in imgs):
@@ -273,7 +503,6 @@ def parse_presenter_project_js(
                 if imgs:
                     result[idx] = (sw, sh, imgs)
 
-    # Format C: Regex fallback when Project.js is non-JSON JavaScript
     if not result:
         slide_markers = list(re.finditer(r'["\']?(Slide\d+)["\']?\s*[:=]', js_text))
         if slide_markers:
@@ -281,33 +510,23 @@ def parse_presenter_project_js(
                 start = m.start()
                 end = slide_markers[idx + 1].start() if idx + 1 < len(slide_markers) else len(js_text)
                 chunk = js_text[start:end]
-                imgs: list[tuple[str, tuple[int, int, int, int] | None]] = []
-                seen: set[str] = set()
+                imgs_r: list[tuple[str, tuple[int, int, int, int] | None]] = []
+                seen_r: set[str] = set()
                 for im in HA_IMAGE_RE.finditer(chunk):
                     fn = im.group(1)
-                    if fn.lower() in IGNORED_PRESENTER_IMAGES or fn in seen:
+                    if fn.lower() in IGNORED_PRESENTER_IMAGES or fn in seen_r:
                         continue
-                    seen.add(fn)
-                    imgs.append((fn, None))
-                if imgs:
-                    result[len(result)] = (default_width, default_height, imgs)
-
-    # Last-resort fallback: if we know expected_slides and found individual JPG backgrounds
-    if not result:
-        jpgs = []
-        seen_j: set[str] = set()
-        for im in HA_IMAGE_RE.finditer(js_text):
-            fn = im.group(1)
-            if fn.lower() in IGNORED_PRESENTER_IMAGES or fn in seen_j:
-                continue
-            seen_j.add(fn)
-            if fn.lower().endswith((".jpg", ".jpeg")):
-                jpgs.append(fn)
-        for idx, fn in enumerate(jpgs[: expected_slides or len(jpgs)]):
-            result[idx] = (default_width, default_height, [(fn, None)])
+                    seen_r.add(fn)
+                    imgs_r.append((fn, None))
+                if imgs_r:
+                    result[len(result)] = (default_width, default_height, imgs_r)
 
     return result
 
+
+# ==========================================
+# High-Level Fetchers
+# ==========================================
 
 def fetch_pdf_asset(
     asset: ContentAsset,
@@ -320,24 +539,43 @@ def fetch_pdf_asset(
     """Download a PDF presentation asset and optionally copy it to export_dir."""
     os.makedirs(assets_dir, exist_ok=True)
     dest_path = os.path.join(assets_dir, f"ct_{asset.ct_id}.pdf")
+    base = f"https://{meta.host}"
+
+    def _save_pdf(data: bytes) -> str:
+        with open(dest_path, "wb") as f:
+            f.write(data)
+        asset.local_source_path = dest_path
+        size_mb = len(data) / (1024 * 1024)
+        if log_fn:
+            log_fn(f"[+] Downloaded PDF '{asset.name or asset.ct_id}' ({size_mb:.2f} MB)")
+        if export_dir:
+            os.makedirs(export_dir, exist_ok=True)
+            nice_name = sanitize_filename(asset.name or f"document_{asset.ct_id}")
+            if not nice_name.lower().endswith(".pdf"):
+                nice_name += ".pdf"
+            shutil.copy2(dest_path, os.path.join(export_dir, nice_name))
+        return dest_path
 
     for url in build_pdf_candidate_urls(asset, meta):
         try:
             data = _http_get_bytes(url, session_token=meta.session_token, cancel_event=cancel_event)
             if data.startswith(PDF_MAGIC):
-                with open(dest_path, "wb") as f:
-                    f.write(data)
-                asset.local_source_path = dest_path
-                size_mb = len(data) / (1024 * 1024)
-                if log_fn:
-                    log_fn(f"[+] Downloaded PDF '{asset.name or asset.ct_id}' ({size_mb:.2f} MB)")
-                if export_dir:
-                    os.makedirs(export_dir, exist_ok=True)
-                    nice_name = sanitize_filename(asset.name or f"document_{asset.ct_id}")
-                    if not nice_name.lower().endswith(".pdf"):
-                        nice_name += ".pdf"
-                    shutil.copy2(dest_path, os.path.join(export_dir, nice_name))
-                return dest_path
+                return _save_pdf(data)
+
+            # Follow Adobe Connect `/system/download` HTML auto-submit form if encountered
+            if b"downloadForm" in data:
+                html_txt = data.decode("utf-8", errors="ignore")
+                m_act = FORM_ACTION_RE.search(html_txt)
+                if m_act:
+                    act = m_act.group(1).strip()
+                    if not act.startswith("http"):
+                        act = f"{base}{'' if act.startswith('/') else '/'}{act}"
+                    act_url = _with_auth_query(act, meta, [("download", "true")])
+                    data2 = _http_get_bytes(
+                        act_url, session_token=meta.session_token, cancel_event=cancel_event
+                    )
+                    if data2.startswith(PDF_MAGIC):
+                        return _save_pdf(data2)
         except AssetFetchCancelledError:
             raise
         except Exception:
@@ -364,15 +602,18 @@ def fetch_presenter_hybrid_asset(
 
     project_js_text = ""
     working_base = ""
-    ticket_suffix = f"?ticket={urllib.parse.quote(meta.ticket)}" if meta.ticket else ""
 
     for base_url in build_presenter_base_urls(asset, meta):
-        for suffix in (ticket_suffix, ""):
-            proj_url = f"{base_url}data/html/Project.js{suffix}"
+        for proj_url in (
+            _with_auth_query(f"{base_url}data/html/Project.js", meta),
+            f"{base_url}data/html/Project.js",
+        ):
             try:
-                raw = _http_get_bytes(proj_url, session_token=meta.session_token, cancel_event=cancel_event)
+                raw = _http_get_bytes(
+                    proj_url, session_token=meta.session_token, cancel_event=cancel_event
+                )
                 text = raw.decode("utf-8", errors="ignore")
-                if "ha/" in text or "Slide" in text or "slides" in text:
+                if "pxi_" in text or "projectdata" in text or "ha/" in text or "Slide" in text:
                     project_js_text = text
                     working_base = base_url
                     with open(os.path.join(ct_dir, "Project.js"), "w", encoding="utf-8") as pf:
@@ -411,12 +652,14 @@ def fetch_presenter_hybrid_asset(
         for fn, box in layers:
             local_img = os.path.join(res_dir, fn)
             if not os.path.exists(local_img):
-                img_url = f"{working_base}data/resources/ha/{urllib.parse.quote(fn)}{ticket_suffix}"
+                img_url = _with_auth_query(
+                    f"{working_base}data/resources/ha/{urllib.parse.quote(fn)}", meta
+                )
                 try:
                     raw_img = _http_get_bytes(
                         img_url, session_token=meta.session_token, cancel_event=cancel_event
                     )
-                    if len(raw_img) > 64:
+                    if any(raw_img.startswith(sig) for sig in IMAGE_MAGICS):
                         with open(local_img, "wb") as imf:
                             imf.write(raw_img)
                 except AssetFetchCancelledError:
@@ -436,14 +679,15 @@ def fetch_presenter_hybrid_asset(
                 layer_boxes=boxes,
             )
 
-    # Optionally export original .pptx if download_url exists
     if export_dir and asset.download_url:
         try:
             base = f"https://{meta.host}"
             dl = asset.download_url
             if not dl.startswith("http"):
                 dl = f"{base}{'' if dl.startswith('/') else '/'}{dl}"
-            raw_pptx = _http_get_bytes(dl, session_token=meta.session_token, cancel_event=cancel_event)
+            raw_pptx = _http_get_bytes(
+                _with_auth_query(dl, meta), session_token=meta.session_token, cancel_event=cancel_event
+            )
             if raw_pptx.startswith(b"PK\x03\x04"):
                 os.makedirs(export_dir, exist_ok=True)
                 nice_name = sanitize_filename(asset.name or f"presentation_{asset.ct_id}")
@@ -468,17 +712,7 @@ def fetch_session_assets(
     cancel_event: threading.Event | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> FetchedAssets:
-    """
-    Download all PDF and PowerPoint assets needed for rendering the slide timeline.
-
-    Args:
-        contents: Mapping `ct_id -> ContentAsset` from manifest/timeline.
-        meta: SessionMeta providing host, ticket, and session cookie.
-        work_dir: Working folder where temporary asset files are stored.
-        needed_pages_by_ct: If provided, only fetches `ct_id`s present in this dict
-                            (and for PPTX, only slide indices in the corresponding set).
-        export_dir: Optional user-visible folder where original PDFs/PPTXs are copied.
-    """
+    """Download all PDF and PowerPoint assets needed for rendering the slide timeline."""
     assets_dir = os.path.join(work_dir, "assets")
     fetched = FetchedAssets()
 

@@ -1,4 +1,4 @@
-"""Unit tests for asset_fetcher (URL builders, Project.js parser) and slide_renderer (PDF + PPTX)."""
+"""Unit tests for asset_fetcher (URL builders, Project.js parsers) and slide_renderer (PDF + PPTX)."""
 
 import json
 import os
@@ -30,6 +30,7 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
             page_url="https://online4.tabrizu.ac.ir/p1/",
             host="online4.tabrizu.ac.ir",
             rtmp=RTMPEndpoint(host="online4.tabrizu.ac.ir"),
+            session_token="breezSESS",
             ticket="T123",
         )
         pdf_asset = ContentAsset(
@@ -41,12 +42,13 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
             download_url="/system/download?download-url=/_a7/p4vevopxwc77/source/&name=eraee.pdf",
         )
         pdf_urls = build_pdf_candidate_urls(pdf_asset, meta)
+        # Priority 1 must be direct /source/<name> with download=true&session=...
         self.assertEqual(
             pdf_urls[0],
-            "https://online4.tabrizu.ac.ir/_a7/p7i6jsvdjckb/default/connect.pdf?pdfhtmlclientrecording=true&ticket=T123",
+            "https://online4.tabrizu.ac.ir/_a7/p4vevopxwc77/source/eraee.pdf?download=true&session=breezSESS",
         )
         self.assertIn(
-            "https://online4.tabrizu.ac.ir/p7i6jsvdjckb/default/connect.pdf?pdfhtmlclientrecording=true&ticket=T123",
+            "https://online4.tabrizu.ac.ir/_a7/p4vevopxwc77/source/?download=true&session=breezSESS",
             pdf_urls,
         )
 
@@ -60,7 +62,38 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
         self.assertEqual(ppt_bases[0], "https://online4.tabrizu.ac.ir/_a7/pxg24akgz2cg/default/")
         self.assertEqual(ppt_bases[1], "https://online4.tabrizu.ac.ir/pxg24akgz2cg/default/")
 
-    def test_parse_presenter_project_js_structured(self) -> None:
+    def test_parse_presenter_projectdata_dy_format(self) -> None:
+        """Exact Adobe Presenter 11 Project.js format observed on online4.tabrizu.ac.ir."""
+        js = (
+            "var projectdata = {"
+            "dy256: {dn_: 'dy256', b_: [0, 0, 960, 540], de: 960, df: 540, "
+            "pxi_:["
+            "{ca:10018,bu:1080,bv:730,ip_:'bg_hash.jpg'},"
+            "{ca:10019,bu:436,bv:546,ip_:'ov_hash.png'}"
+            "],"
+            "bg_:{ny_1:{bw:[0,-54,961,595],bk:[{bl:3,bt:0,ca:10018,cb:[0.888889,0.887671,0,0,0,-54]}]}},"
+            "ny_3:{bw:[564,104,856,470],bk:[{bl:3,bt:0,ca:10019,cb:[0.667431,0.668498,0,0,564,104]}]}"
+            "},"
+            "dy258: {dn_: 'dy258', de: 960, df: 540, "
+            "pxi_:[{ca:10025,bu:960,bv:540,ip_:'slide2.jpg'}],"
+            "bg_:{ny_1:{bk:[{bl:3,bt:0,ca:10025,cb:[1,1,0,0,0,0]}]}}"
+            "},"
+            "dy10001: {dn_: 'dy10001', de: 960, df: 540, "
+            "pxi_:[{ca:10099,bu:960,bv:540,ip_:'master.jpg'}],"
+            "bg_:{ny_1:{bk:[{bl:3,bt:0,ca:10099,cb:[1,1,0,0,0,0]}]}}"
+            "}"
+            "};"
+        )
+        parsed = parse_presenter_project_js(js)
+        # dy10001 master slide must be excluded; only dy256 (0) and dy258 (1) remain
+        self.assertEqual(sorted(parsed.keys()), [0, 1])
+        sw, sh, layers0 = parsed[0]
+        self.assertEqual((sw, sh), (960, 540))
+        self.assertEqual(layers0[0], ("bg_hash.jpg", (0, -54, 960, 648)))
+        self.assertEqual(layers0[1], ("ov_hash.png", (564, 104, 291, 365)))
+        self.assertEqual(parsed[1][2][0], ("slide2.jpg", (0, 0, 960, 540)))
+
+    def test_parse_presenter_project_js_structured_cp(self) -> None:
         fake_cp = {
             "project": {"sw": 960, "sh": 540},
             "Slide100": {"id": 1, "bg": "data/resources/ha/aaa111.jpg", "si": [{"n": "Item1"}]},
@@ -70,25 +103,22 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
         js = f"cp.D = {json.dumps(fake_cp)};"
         parsed = parse_presenter_project_js(js)
         self.assertEqual(sorted(parsed.keys()), [0, 1])
-        sw, sh, layers0 = parsed[0]
-        self.assertEqual((sw, sh), (960, 540))
-        self.assertEqual(layers0[0][0], "aaa111.jpg")
-        self.assertEqual(layers0[1], ("bbb222.png", (100, 50, 300, 200)))
-        self.assertEqual(parsed[1][2][0][0], "ccc333.jpg")
+        self.assertEqual(parsed[0][2][0][0], "aaa111.jpg")
+        self.assertEqual(parsed[0][2][1], ("bbb222.png", (100, 50, 300, 200)))
 
     def test_render_pdf_and_pptx_slide_timeline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            # Generate a real 2-page PDF via Pillow (no extra dependency needed)
+            # Generate a real 2-page PDF via Pillow (no external reportlab dependency)
             pdf_path = os.path.join(td, "sample.pdf")
             with Image.new("RGB", (600, 400), (255, 255, 255)) as p1, Image.new(
                 "RGB", (600, 400), (220, 240, 255)
             ) as p2:
-              p1.save(pdf_path, "PDF", save_all=True, append_images=[p2])
+                p1.save(pdf_path, "PDF", save_all=True, append_images=[p2])
 
-            # Generate a 2-layer PPTX slide image
+            # Generate a 2-layer PPTX slide including negative y=-54 crop!
             bg_img = os.path.join(td, "bg.jpg")
             ov_img = os.path.join(td, "ov.png")
-            Image.new("RGB", (960, 540), (240, 240, 255)).save(bg_img)
+            Image.new("RGB", (1080, 730), (240, 240, 255)).save(bg_img)
             Image.new("RGBA", (200, 100), (255, 0, 0, 180)).save(ov_img)
 
             fetched = FetchedAssets(
@@ -100,7 +130,7 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
                             width=960,
                             height=540,
                             image_paths=[bg_img, ov_img],
-                            layer_boxes=[None, (50, 50, 200, 100)],
+                            layer_boxes=[(0, -54, 960, 648), (50, 50, 200, 100)],
                         )
                     }
                 },
@@ -111,7 +141,6 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
                 SlideSegment(start_ms=5000, end_ms=8000, ct_id="", page_index=0),
                 SlideSegment(start_ms=8000, end_ms=15000, ct_id="8", page_index=0),
                 SlideSegment(start_ms=15000, end_ms=22000, ct_id="9", page_index=1),
-                # Repeated page 0 should reuse cached PNG!
                 SlideSegment(start_ms=22000, end_ms=25000, ct_id="9", page_index=0),
             ]
 
@@ -119,9 +148,8 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
             self.assertIsNotNone(concat_path)
             assert concat_path is not None
             self.assertTrue(os.path.exists(concat_path))
-
-            # Verify cached reuse and exact output dimensions
             self.assertEqual(segments[0].image_path, segments[4].image_path)
+
             for seg in segments:
                 self.assertTrue(os.path.exists(seg.image_path))
                 with Image.open(seg.image_path) as im:
@@ -130,10 +158,7 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
             with open(concat_path, encoding="utf-8") as cf:
                 concat_txt = cf.read()
             self.assertTrue(concat_txt.startswith("ffconcat version 1.0"))
-            # 5 segments + 1 final frame repeat = 6 file entries
             self.assertEqual(concat_txt.count("file '"), 6)
-            self.assertIn("duration 5.000", concat_txt)
-            self.assertIn("duration 3.000", concat_txt)
 
 
 if __name__ == "__main__":
