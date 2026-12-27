@@ -393,10 +393,13 @@ class TestRTMPClient(unittest.TestCase):
                             _srv_send_chunked(conn, 5, 18, msid, e2, ts=3650000)
                             # Deliberately pause here (no Stop/EOF) to trigger client seek!
                         elif sname == "mainstream" and start_arg > 0.0:
+                            # Replicate REAL AMS 5 behavior: timestamps reset to 0 relative to start_arg!
+                            rel_ts_e3 = max(0, int(4200000 - start_arg))
+                            rel_ts_stop = max(0, int(5500000 - start_arg))
                             e3 = rd.amf0_encode_many("playEvent", {"id": 30.0, "time": 4200000.0}, "streamAdded", [{"streamName": "/cameraVoip_0_23"}])
                             stop_ev = rd.amf0_encode_many("playEvent", "__stop__")
-                            _srv_send_chunked(conn, 5, 18, msid, e3, ts=4200000)
-                            _srv_send_chunked(conn, 5, 18, msid, stop_ev, ts=5500000)
+                            _srv_send_chunked(conn, 5, 18, msid, e3, ts=rel_ts_e3)
+                            _srv_send_chunked(conn, 5, 18, msid, stop_ev, ts=rel_ts_stop)
                     elif cmd == "seek":
                         # Respond to seek by sending the post-1h event + __stop__!
                         e3 = rd.amf0_encode_many("playEvent", {"id": 30.0, "time": 4200000.0}, "streamAdded", [{"streamName": "/cameraVoip_0_23"}])
@@ -431,6 +434,9 @@ class TestRTMPClient(unittest.TestCase):
             stems = [m.stem for m in media]
             self.assertIn("cameraVoip_0_3", stems)
             self.assertIn("cameraVoip_0_23", stems)
+            m23 = next(m for m in media if m.stem == "cameraVoip_0_23")
+            self.assertGreaterEqual(m23.start_ms, 4190000)
+            self.assertLessEqual(m23.start_ms, 4210000)
         finally:
             cli.close()
             t.join(timeout=3)

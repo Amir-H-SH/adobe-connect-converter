@@ -155,7 +155,10 @@ def _normalize_pod_stream(
     max_local_ms = 0
 
     for ev in pod_events:
-        local_ms = max(0, int(ev.get("time_ms", 0)))
+        raw_local = int(ev.get("time_ms", 0))
+        if raw_local < 0 or raw_local >= 0xF0000000:
+            continue
+        local_ms = raw_local
         if local_ms > max_local_ms:
             max_local_ms = local_ms
 
@@ -189,7 +192,10 @@ def _normalize_pod_stream(
 
     norm_events: list[dict[str, Any]] = []
     for ev in pod_events:
-        local_ms = max(0, int(ev.get("time_ms", 0)))
+        raw_local = int(ev.get("time_ms", 0))
+        if raw_local < 0 or raw_local >= 0xF0000000:
+            continue
+        local_ms = raw_local
         vals = ev.get("values")
         if not isinstance(vals, list) or not vals:
             continue
@@ -568,7 +574,7 @@ def build_session_timeline(
             ms_events = json.load(jf)
         for ev in ms_events:
             t_ms = int(ev.get("time_ms", 0))
-            if t_ms > max_ms:
+            if 0 <= t_ms < 0xF0000000 and t_ms > max_ms:
                 max_ms = t_ms
             vals = ev.get("values")
             if isinstance(vals, list) and len(vals) > 1 and vals[0] == "onMetaData" and isinstance(vals[1], dict):
