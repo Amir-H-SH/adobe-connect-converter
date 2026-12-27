@@ -37,6 +37,31 @@ class SessionMeta:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SessionMeta:
+        rtmp_raw = data.get("rtmp") or {}
+        endpoint = RTMPEndpoint(
+            scheme=str(rtmp_raw.get("scheme", "rtmps")),
+            host=str(rtmp_raw.get("host", "")),
+            port=int(rtmp_raw.get("port", 2443)),
+            use_tls=bool(rtmp_raw.get("use_tls", True)),
+            origin_prefix=str(rtmp_raw.get("origin_prefix", "")),
+        )
+        return cls(
+            raw_url=str(data.get("raw_url", "")),
+            page_url=str(data.get("page_url", "")),
+            host=str(data.get("host", "")),
+            rtmp=endpoint,
+            app_instance=str(data.get("app_instance", "")),
+            stream_name=str(data.get("stream_name", "")),
+            session_token=str(data.get("session_token", "")),
+            ticket=str(data.get("ticket", "")),
+            ott=str(data.get("ott", "")),
+            sco_id=str(data.get("sco_id", "")),
+            account_id=str(data.get("account_id", "")),
+            swf_url=str(data.get("swf_url", "")),
+        )
+
 
 @dataclass(slots=True)
 class MediaStreamInfo:
@@ -72,6 +97,23 @@ class ContentAsset:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ContentAsset:
+        return cls(
+            ct_id=str(data.get("ct_id", "")),
+            name=str(data.get("name", "")),
+            content_type=str(data.get("content_type", "")),
+            content_output_path=str(data.get("content_output_path", "")),
+            playback_output_path=str(data.get("playback_output_path", "")),
+            playback_file_html=str(data.get("playback_file_html", "")),
+            download_url=str(data.get("download_url", "")),
+            sco_id=str(data.get("sco_id", "")),
+            total_slides=int(data.get("total_slides", 0) or 0),
+            width=int(data.get("width", 0) or 0),
+            height=int(data.get("height", 0) or 0),
+            local_source_path=str(data.get("local_source_path", "")),
+        )
+
 
 @dataclass(slots=True)
 class PodStreamInfo:
@@ -97,4 +139,71 @@ class RTMPSDownloadResult:
     manifest_json: str
     media_streams: list[MediaStreamInfo] = field(default_factory=list)
     pod_streams: list[PodStreamInfo] = field(default_factory=list)
+    contents: dict[str, ContentAsset] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class TimelineClip:
+    """Positioned audio or video FLV clip on the session timeline."""
+
+    stem: str
+    filepath: str
+    stream_type: str  # "cameraVoip" or "screenshare"
+    start_ms: int
+    end_ms: int | None = None
+    duration_s: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class SlideSegment:
+    """Represents a single active slide/page displayed during [start_ms, end_ms)."""
+
+    start_ms: int
+    end_ms: int
+    ct_id: str  # "" means blank / no active slide
+    page_index: int = 0  # 0-based page or slide index
+    rotation: int = 0    # degrees (0, 90, 180, 270)
+    title: str = ""
+    image_path: str = ""
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, self.end_ms - self.start_ms)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class PresenterSlideAsset:
+    """Visual assets for one slide of a producer-hybrid PowerPoint presentation."""
+
+    slide_index: int
+    width: int = 960
+    height: int = 540
+    image_paths: list[str] = field(default_factory=list)
+    layer_boxes: list[tuple[int, int, int, int] | None] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class FetchedAssets:
+    """Container of locally downloaded presentation assets indexed by ct_id."""
+
+    pdf_paths: dict[str, str] = field(default_factory=dict)
+    presenter_slides: dict[str, dict[int, PresenterSlideAsset]] = field(default_factory=dict)
+    exported_files: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class SessionTimeline:
+    """Unified timeline combining audio, screenshare, and slide segments."""
+
+    total_duration_ms: int
+    base_start_ms: int = 0
+    audio_clips: list[TimelineClip] = field(default_factory=list)
+    video_clips: list[TimelineClip] = field(default_factory=list)
+    slide_segments: list[SlideSegment] = field(default_factory=list)
     contents: dict[str, ContentAsset] = field(default_factory=dict)

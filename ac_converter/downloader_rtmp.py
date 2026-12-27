@@ -450,7 +450,7 @@ class RTMPClient:
         payload = struct.pack(">H", event_type) + data_bytes
         self.send_message(csid=2, msg_type=4, msg_stream_id=0, payload=payload)
 
-    def send_set_buffer_length(self, stream_id: int, buffer_ms: int = 300000) -> None:
+    def send_set_buffer_length(self, stream_id: int, buffer_ms: int = 36000000) -> None:
         data = struct.pack(">II", int(stream_id), int(buffer_ms))
         self.send_user_control(3, data)
 
@@ -1057,7 +1057,7 @@ def _play_stream_to_handler(
             msg_stream_id=stream_id,
             track_tx=False,
         )
-        client.send_set_buffer_length(stream_id, buffer_ms=300000)
+        client.send_set_buffer_length(stream_id, buffer_ms=36000000)
 
         eof_seen = False
         duration_ms = 0.0
@@ -1074,6 +1074,7 @@ def _play_stream_to_handler(
             elif mtype == 18:
                 data_events_seen += 1
                 vals = amf0_decode_all(data)
+                stop_marker = False
                 if vals:
                     head = vals[0]
                     if head == "onPlayStatus" and len(vals) > 1 and isinstance(vals[1], dict):
@@ -1083,10 +1084,14 @@ def _play_stream_to_handler(
                         dur = vals[1].get("duration")
                         if isinstance(dur, (int, float)) and dur > 0:
                             duration_ms = float(dur) * 1000.0
+                    if head == "playEvent" and len(vals) >= 2 and vals[1] == "__stop__":
+                        stop_marker = True
                 if on_data_packet:
                     on_data_packet(ts, data, vals)
                 else:
                     on_media_packet(mtype, ts, data)
+                if stop_marker:
+                    return "complete"
 
             if progress_cb:
                 now = time.monotonic()
@@ -1096,6 +1101,9 @@ def _play_stream_to_handler(
                     progress_cb(bytes_seen, ts, duration_ms, pct)
             return None
 
+        buffer_nudges = 0
+        last_ts_seen = 0
+
         while True:
             if cancel_event and cancel_event.is_set():
                 raise RTMPCancelledError("Cancelled by user.")
@@ -1104,8 +1112,26 @@ def _play_stream_to_handler(
                 msg_type, ts, sid, payload = client.read_message(
                     idle_timeout=4.0 if eof_seen else 25.0
                 )
+                if ts > last_ts_seen:
+                    last_ts_seen = ts
             except TimeoutError:
-                if eof_seen or data_events_seen > 0:
+                if eof_seen:
+                    break
+                if (
+                    data_events_seen > 0
+                    and duration_ms > 0
+                    and last_ts_seen < (duration_ms - 5000.0)
+                    and buffer_nudges < 2
+                ):
+                    buffer_nudges += 1
+                    client.send_set_buffer_length(stream_id, buffer_ms=36000000)
+                    continue
+                if data_events_seen > 0:
+                    if log_fn and duration_ms > 0 and last_ts_seen < (duration_ms - 10000.0):
+                        log_fn(
+                            f"[-] Stream '{stream_name}' timed out at {last_ts_seen / 1000:.1f}s "
+                            f"/ {duration_ms / 1000:.1f}s; continuing with collected events."
+                        )
                     break
                 raise RTMPError(f"Timed out receiving stream '{stream_name}'.")
             except EOFError as e:
