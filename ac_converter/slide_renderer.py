@@ -1,12 +1,16 @@
-"""Render PDF pages and PowerPoint slides to video-sized frames and build FFmpeg concat scripts."""
+"""Render PDF pages, PowerPoint slides, and Whiteboard annotations to video frames for FFmpeg."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import os
+import re
 import threading
-from typing import Callable
+from typing import Any, Callable
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 try:
     import pypdfium2 as pdfium
@@ -17,18 +21,25 @@ except ImportError:
 
 from .models import FetchedAssets, PresenterSlideAsset, SlideSegment
 
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+
 
 class SlideRenderCancelledError(Exception):
     """Raised when the user cancels slide rendering."""
 
 
-def fit_image_to_canvas(
+def fit_image_to_canvas_with_box(
     img: Image.Image,
     width: int,
     height: int,
     bg_color: tuple[int, int, int] = (0, 0, 0),
-) -> Image.Image:
-    """Resize an image preserving aspect ratio and center it on an RGB canvas."""
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """
+    Resize an image preserving aspect ratio and center it on an RGB canvas.
+
+    Returns:
+        (canvas_rgb, (offset_x, offset_y, fitted_w, fitted_h))
+    """
     if img.mode == "RGBA":
         white_bg = Image.new("RGB", img.size, (255, 255, 255))
         white_bg.paste(img, mask=img.split()[3])
@@ -40,7 +51,7 @@ def fit_image_to_canvas(
 
     src_w, src_h = src.size
     if src_w <= 0 or src_h <= 0:
-        return Image.new("RGB", (width, height), bg_color)
+        return Image.new("RGB", (width, height), bg_color), (0, 0, width, height)
 
     scale = min(width / src_w, height / src_h)
     new_w = max(1, int(round(src_w * scale)))
@@ -51,20 +62,30 @@ def fit_image_to_canvas(
     offset_x = (width - new_w) // 2
     offset_y = (height - new_h) // 2
     canvas.paste(resized, (offset_x, offset_y))
+    return canvas, (offset_x, offset_y, new_w, new_h)
+
+
+def fit_image_to_canvas(
+    img: Image.Image,
+    width: int,
+    height: int,
+    bg_color: tuple[int, int, int] = (0, 0, 0),
+) -> Image.Image:
+    canvas, _box = fit_image_to_canvas_with_box(img, width, height, bg_color=bg_color)
     return canvas
 
 
-def render_pdf_page_from_doc(
+def render_pdf_page_from_doc_with_meta(
     doc,
     page_index: int,
     width: int,
     height: int,
     rotation: int = 0,
-) -> Image.Image:
-    """Render a single page from an open pypdfium2.PdfDocument onto a fitted RGB canvas."""
+) -> tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]]:
+    """Render one page from an open pypdfium2.PdfDocument returning (canvas, content_box, (pw, ph))."""
     total_pages = len(doc)
     if total_pages <= 0:
-        return Image.new("RGB", (width, height), (0, 0, 0))
+        return Image.new("RGB", (width, height), (0, 0, 0)), (0, 0, width, height), (float(width), float(height))
 
     clamped_idx = max(0, min(page_index, total_pages - 1))
     page = doc[clamped_idx]
@@ -74,41 +95,52 @@ def render_pdf_page_from_doc(
             pw, ph = ph, pw
         if pw > 0 and ph > 0:
             scale = min(width / pw, height / ph)
-            # Clamp scale for crisp text without excessive memory usage
             scale = max(0.5, min(scale, 3.0))
         else:
             scale = 1.5
+            pw, ph = float(width), float(height)
         bitmap = page.render(scale=scale, rotation=rotation % 360)
         pil_img = bitmap.to_pil()
         try:
-            return fit_image_to_canvas(pil_img, width, height)
+            canvas, box = fit_image_to_canvas_with_box(pil_img, width, height)
+            return canvas, box, (float(pw), float(ph))
         finally:
             pil_img.close()
     finally:
         page.close()
 
 
-def render_presenter_slide(
+def render_pdf_page_from_doc(
+    doc,
+    page_index: int,
+    width: int,
+    height: int,
+    rotation: int = 0,
+) -> Image.Image:
+    canvas, _box, _native = render_pdf_page_from_doc_with_meta(doc, page_index, width, height, rotation)
+    return canvas
+
+
+def render_presenter_slide_with_meta(
     slide_asset: PresenterSlideAsset,
     width: int,
     height: int,
-) -> Image.Image:
-    """Compose a producer-hybrid PowerPoint slide from its downloaded image layers."""
-    if not slide_asset.image_paths:
-        return Image.new("RGB", (width, height), (0, 0, 0))
-
-    # Single-image slide (most common when Presenter renders full slide PNG/JPG)
-    if len(slide_asset.image_paths) == 1:
-        with Image.open(slide_asset.image_paths[0]) as im:
-            return fit_image_to_canvas(im, width, height)
-
-    # Multi-layer composition (background + positioned overlays)
+) -> tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]]:
+    """Compose a producer-hybrid PowerPoint slide returning (canvas, content_box, (base_w, base_h))."""
     base_w = max(1, slide_asset.width or width)
     base_h = max(1, slide_asset.height or height)
+
+    if not slide_asset.image_paths:
+        return Image.new("RGB", (width, height), (0, 0, 0)), (0, 0, width, height), (float(base_w), float(base_h))
+
+    if len(slide_asset.image_paths) == 1:
+        with Image.open(slide_asset.image_paths[0]) as im:
+            canvas, box = fit_image_to_canvas_with_box(im, width, height)
+            return canvas, box, (float(base_w), float(base_h))
+
     composed = Image.new("RGBA", (base_w, base_h), (255, 255, 255, 255))
 
     def _blend_layer(canvas_rgba: Image.Image, layer_rgba: Image.Image, bx: int, by: int) -> None:
-        """Alpha-composite `layer_rgba` onto `canvas_rgba` even when (bx, by) is negative or extends off-canvas."""
         cw, ch = canvas_rgba.size
         lw, lh = layer_rgba.size
         src_x0 = max(0, -bx)
@@ -134,13 +166,11 @@ def render_presenter_slide(
                             layer = layer.resize((bw, bh), Image.Resampling.LANCZOS)
                         _blend_layer(composed, layer, bx, by)
                         continue
-                # Full-slide layer without explicit box
                 if layer.size != (base_w, base_h):
                     if idx == 0:
                         layer = layer.resize((base_w, base_h), Image.Resampling.LANCZOS)
                         composed.alpha_composite(layer, dest=(0, 0))
                     else:
-                        # Center unpositioned overlay without distorting aspect ratio
                         scale = min(base_w / layer.width, base_h / layer.height)
                         nw = max(1, int(round(layer.width * scale)))
                         nh = max(1, int(round(layer.height * scale)))
@@ -152,9 +182,154 @@ def render_presenter_slide(
             continue
 
     try:
-        return fit_image_to_canvas(composed, width, height)
+        canvas, cbox = fit_image_to_canvas_with_box(composed, width, height)
+        return canvas, cbox, (float(base_w), float(base_h))
     finally:
         composed.close()
+
+
+def render_presenter_slide(
+    slide_asset: PresenterSlideAsset,
+    width: int,
+    height: int,
+) -> Image.Image:
+    canvas, _box, _native = render_presenter_slide_with_meta(slide_asset, width, height)
+    return canvas
+
+
+def _int_to_rgba(color_val: Any, alpha_val: Any = 1.0) -> tuple[int, int, int, int]:
+    """Convert Adobe Connect 24-bit integer color (0xRRGGBB) + float alpha to RGBA tuple."""
+    try:
+        col = int(float(color_val or 0)) & 0xFFFFFF
+    except (TypeError, ValueError):
+        col = 0
+    try:
+        a_f = max(0.0, min(1.0, float(alpha_val if alpha_val is not None else 1.0)))
+    except (TypeError, ValueError):
+        a_f = 1.0
+    return ((col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF, int(round(a_f * 255)))
+
+
+def draw_whiteboard_overlay(
+    base_rgb: Image.Image,
+    shapes: list[dict[str, Any]],
+    content_box: tuple[int, int, int, int],
+    native_size: tuple[float, float],
+) -> Image.Image:
+    """
+    Composite Adobe Connect whiteboard shapes (`set_WB_So_*`) onto a copy of `base_rgb`.
+
+    Coordinates in Adobe Connect whiteboard shapes are in native whiteboard units
+    `(0..nat_w, 0..nat_h)` with `pts` normalized inside each shape's `(x, y, width, height)`.
+    """
+    if not shapes:
+        return base_rgb.copy()
+
+    ox, oy, cw, ch = content_box
+    nat_w, nat_h = native_size
+    if nat_w <= 0 or nat_h <= 0:
+        nat_w, nat_h = float(cw), float(ch)
+
+    scale_x = cw / nat_w
+    scale_y = ch / nat_h
+    avg_scale = (scale_x + scale_y) / 2.0
+
+    def _to_px(nx: float, ny: float) -> tuple[float, float]:
+        return (ox + nx * scale_x, oy + ny * scale_y)
+
+    overlay = Image.new("RGBA", base_rgb.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    for sh in shapes:
+        if not isinstance(sh, dict):
+            continue
+        stype = str(sh.get("type", "pencil")).lower().strip()
+        alpha = sh.get("alpha", 1.0)
+        if stype == "highlighter" and (alpha is None or float(alpha) >= 0.99):
+            alpha = 0.40
+        stroke_rgba = _int_to_rgba(sh.get("strokeCol", 0), alpha)
+
+        try:
+            sx = float(sh.get("x", 0.0) or 0.0)
+            sy = float(sh.get("y", 0.0) or 0.0)
+            sw = float(sh.get("width", 0.0) or 0.0)
+            sh_h = float(sh.get("height", 0.0) or 0.0)
+            raw_weight = float(sh.get("strokeWeight", 2.0) or 2.0)
+        except (TypeError, ValueError):
+            continue
+
+        line_w = max(1, int(round(raw_weight * avg_scale)))
+        pts = sh.get("pts")
+
+        if stype in ("pencil", "highlighter", "freehand", "polyline") or (
+            isinstance(pts, list) and len(pts) > 0 and stype not in ("line", "arrow", "rect", "rectangle", "ellipse", "oval", "circle", "text")
+        ):
+            if not isinstance(pts, list) or not pts:
+                continue
+            screen_pts: list[tuple[float, float]] = []
+            for p in pts:
+                if not isinstance(p, dict):
+                    continue
+                px_n = float(p.get("x", 0.0) or 0.0)
+                py_n = float(p.get("y", 0.0) or 0.0)
+                screen_pts.append(_to_px(sx + px_n * sw, sy + py_n * sh_h))
+            if not screen_pts:
+                continue
+            if len(screen_pts) == 1:
+                cx, cy = screen_pts[0]
+                r = max(1.0, line_w / 2.0)
+                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
+            else:
+                draw.line(screen_pts, fill=stroke_rgba, width=line_w, joint="curve")
+                r = max(1.0, line_w / 2.0)
+                for cx, cy in (screen_pts[0], screen_pts[-1]):
+                    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
+            continue
+
+        if stype in ("line", "arrow"):
+            if isinstance(pts, list) and len(pts) >= 2 and isinstance(pts[0], dict) and isinstance(pts[-1], dict):
+                p0 = _to_px(sx + float(pts[0].get("x", 0)) * sw, sy + float(pts[0].get("y", 0)) * sh_h)
+                p1 = _to_px(sx + float(pts[-1].get("x", 1)) * sw, sy + float(pts[-1].get("y", 1)) * sh_h)
+            else:
+                p0 = _to_px(sx, sy)
+                p1 = _to_px(sx + sw, sy + sh_h)
+            draw.line([p0, p1], fill=stroke_rgba, width=line_w)
+            if stype == "arrow":
+                dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                ang = math.atan2(dy, dx)
+                head_len = max(8.0, line_w * 4.0)
+                left = (p1[0] - head_len * math.cos(ang - 0.45), p1[1] - head_len * math.sin(ang - 0.45))
+                right = (p1[0] - head_len * math.cos(ang + 0.45), p1[1] - head_len * math.sin(ang + 0.45))
+                draw.polygon([p1, left, right], fill=stroke_rgba)
+            continue
+
+        x0, y0 = _to_px(sx, sy)
+        x1, y1 = _to_px(sx + sw, sy + sh_h)
+        bbox = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+        fill_rgba = None
+        if sh.get("fillCol") is not None and int(float(sh.get("fillCol", -1))) >= 0:
+            fill_rgba = _int_to_rgba(sh.get("fillCol"), alpha)
+
+        if stype in ("rect", "rectangle"):
+            draw.rectangle(bbox, fill=fill_rgba, outline=stroke_rgba, width=line_w)
+        elif stype in ("ellipse", "oval", "circle"):
+            draw.ellipse(bbox, fill=fill_rgba, outline=stroke_rgba, width=line_w)
+        elif stype == "text":
+            txt = HTML_TAG_RE.sub("", str(sh.get("htmlText", "") or "")).strip()
+            if txt:
+                draw.text((bbox[0], bbox[1]), txt, fill=stroke_rgba)
+
+    base_rgba = base_rgb.convert("RGBA")
+    try:
+        merged = Image.alpha_composite(base_rgba, overlay)
+        try:
+            return merged.convert("RGB")
+        finally:
+            merged.close()
+    finally:
+        base_rgba.close()
+        overlay.close()
 
 
 def _escape_concat_path(path: str) -> str:
@@ -165,7 +340,8 @@ def _escape_concat_path(path: str) -> str:
 def write_ffmpeg_concat_file(segments: list[SlideSegment], concat_path: str) -> str:
     """
     Write an FFmpeg `concat` demuxer manifest for the rendered slide segments.
-    Repeats the final file entry so FFmpeg holds the last frame for its full duration.
+    Repeats the final file entry with an explicit minimal duration so FFmpeg holds
+    the last frame without extending the video past its true end time.
     """
     valid_segments = [s for s in segments if s.image_path and s.duration_ms > 0]
     if not valid_segments:
@@ -177,8 +353,6 @@ def write_ffmpeg_concat_file(segments: list[SlideSegment], concat_path: str) -> 
         lines.append(f"file '{_escape_concat_path(seg.image_path)}'")
         lines.append(f"duration {dur_sec:.3f}")
 
-    # Repeat final frame per FFmpeg concat demuxer specification with an explicit
-    # minimal duration so FFmpeg does not inherit the previous segment's duration.
     lines.append(f"file '{_escape_concat_path(valid_segments[-1].image_path)}'")
     lines.append("duration 0.040")
 
@@ -198,11 +372,8 @@ def render_slide_timeline(
     log_fn: Callable[[str], None] | None = None,
 ) -> str | None:
     """
-    Render every unique slide/page referenced in `segments` into `work_dir/rendered_slides/`,
-    populate `seg.image_path` on each segment, and generate `work_dir/slides_concat.txt`.
-
-    Returns:
-        Path to `slides_concat.txt`, or None if `segments` is empty.
+    Render every unique slide + whiteboard state referenced in `segments` into
+    `work_dir/rendered_slides/`, populate `seg.image_path`, and generate `slides_concat.txt`.
     """
     if not segments:
         return None
@@ -214,10 +385,46 @@ def render_slide_timeline(
     if not os.path.exists(blank_path):
         Image.new("RGB", (width, height), (0, 0, 0)).save(blank_path, format="PNG")
 
-    # Cache open PdfDocument handles per ct_id for fast multi-page rendering
     open_pdf_docs: dict[str, object] = {}
-    rendered_cache: dict[tuple[str, int, int], str] = {}
+    # Cache rendered base pages in RAM: (ct_id, page_idx, rot) -> (PIL.Image, content_box, native_page_size)
+    base_page_cache: dict[tuple[str, int, int], tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]]] = {}
+    # Cache final saved PNG paths (including whiteboard hash)
+    png_cache: dict[tuple[str, int, int, str], str] = {}
     rendered_count = 0
+
+    def _get_base_page(
+        ct_id: str, page_index: int, rot: int
+    ) -> tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]] | None:
+        bkey = (ct_id, page_index, rot)
+        if bkey in base_page_cache:
+            return base_page_cache[bkey]
+
+        # Case 1: PDF presentation
+        if ct_id in fetched_assets.pdf_paths:
+            if not HAS_PDFIUM:
+                if log_fn:
+                    log_fn("[!] pypdfium2 is not installed; falling back to blank slide for PDF.")
+                return None
+            doc = open_pdf_docs.get(ct_id)
+            if doc is None:
+                doc = pdfium.PdfDocument(fetched_assets.pdf_paths[ct_id])
+                open_pdf_docs[ct_id] = doc
+            res = render_pdf_page_from_doc_with_meta(doc, page_index, width, height, rotation=rot)
+            base_page_cache[bkey] = res
+            return res
+
+        # Case 2: PowerPoint producer-hybrid presentation
+        ppt_map = fetched_assets.presenter_slides.get(ct_id)
+        if ppt_map:
+            slide_asset = ppt_map.get(page_index)
+            if slide_asset is None:
+                nearest_idx = min(ppt_map.keys(), key=lambda k: abs(k - page_index))
+                slide_asset = ppt_map[nearest_idx]
+            res = render_presenter_slide_with_meta(slide_asset, width, height)
+            base_page_cache[bkey] = res
+            return res
+
+        return None
 
     try:
         for seg in segments:
@@ -228,72 +435,72 @@ def render_slide_timeline(
                 seg.image_path = blank_path
                 continue
 
-            key = (seg.ct_id, seg.page_index, seg.rotation % 360)
-            if key in rendered_cache:
-                seg.image_path = rendered_cache[key]
+            rot = seg.rotation % 360
+            wb_hash = ""
+            if seg.wb_shapes:
+                raw_wb = json.dumps(
+                    {"n": seg.wb_native_size, "s": seg.wb_shapes},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                wb_hash = hashlib.sha1(raw_wb).hexdigest()[:10]
+
+            fkey = (seg.ct_id, seg.page_index, rot, wb_hash)
+            if fkey in png_cache:
+                seg.image_path = png_cache[fkey]
                 continue
 
-            out_png = os.path.join(
-                slides_dir, f"ct{seg.ct_id}_p{seg.page_index}_r{seg.rotation % 360}.png"
-            )
-
-            # Case 1: PDF presentation
-            if seg.ct_id in fetched_assets.pdf_paths:
-                if not HAS_PDFIUM:
-                    if log_fn:
-                        log_fn("[!] pypdfium2 is not installed; falling back to blank slide for PDF.")
+            base_entry = _get_base_page(seg.ct_id, seg.page_index, rot)
+            if base_entry is None:
+                # Standalone whiteboard without PDF/PPTX backing -> white canvas if shapes exist
+                if seg.wb_shapes:
+                    nw, nh = seg.wb_native_size
+                    if nw <= 0 or nh <= 0:
+                        nw, nh = float(width), float(height)
+                    wb_canvas = Image.new("RGB", (width, height), (255, 255, 255))
+                    final_img = draw_whiteboard_overlay(wb_canvas, seg.wb_shapes, (0, 0, width, height), (nw, nh))
+                    wb_canvas.close()
+                else:
+                    png_cache[fkey] = blank_path
                     seg.image_path = blank_path
-                    rendered_cache[key] = blank_path
                     continue
+            else:
+                base_img, content_box, page_native = base_entry
+                if seg.wb_shapes:
+                    nat_w, nat_h = seg.wb_native_size
+                    if nat_w <= 0 or nat_h <= 0:
+                        nat_w, nat_h = page_native
+                    final_img = draw_whiteboard_overlay(base_img, seg.wb_shapes, content_box, (nat_w, nat_h))
+                else:
+                    final_img = base_img.copy()
 
-                doc = open_pdf_docs.get(seg.ct_id)
-                if doc is None:
-                    doc = pdfium.PdfDocument(fetched_assets.pdf_paths[seg.ct_id])
-                    open_pdf_docs[seg.ct_id] = doc
+            suffix = f"_wb{wb_hash}" if wb_hash else ""
+            out_png = os.path.join(slides_dir, f"ct{seg.ct_id}_p{seg.page_index}_r{rot}{suffix}.png")
+            try:
+                final_img.save(out_png, format="PNG")
+            finally:
+                final_img.close()
 
-                img = render_pdf_page_from_doc(
-                    doc, seg.page_index, width, height, rotation=seg.rotation
-                )
-                try:
-                    img.save(out_png, format="PNG")
-                finally:
-                    img.close()
-                rendered_cache[key] = out_png
-                seg.image_path = out_png
-                rendered_count += 1
-                continue
-
-            # Case 2: PowerPoint producer-hybrid presentation
-            ppt_map = fetched_assets.presenter_slides.get(seg.ct_id)
-            if ppt_map:
-                slide_asset = ppt_map.get(seg.page_index)
-                if slide_asset is None:
-                    # Clamp to nearest available slide index
-                    nearest_idx = min(ppt_map.keys(), key=lambda k: abs(k - seg.page_index))
-                    slide_asset = ppt_map[nearest_idx]
-                img = render_presenter_slide(slide_asset, width, height)
-                try:
-                    img.save(out_png, format="PNG")
-                finally:
-                    img.close()
-                rendered_cache[key] = out_png
-                seg.image_path = out_png
-                rendered_count += 1
-                continue
-
-            # Asset unavailable -> blank frame
-            rendered_cache[key] = blank_path
-            seg.image_path = blank_path
+            png_cache[fkey] = out_png
+            seg.image_path = out_png
+            rendered_count += 1
 
         if log_fn:
+            wb_frames = sum(1 for k in png_cache if k[3])
+            wb_note = f" ({wb_frames} with whiteboard annotations)" if wb_frames else ""
             log_fn(
-                f"[+] Rendered {rendered_count} unique slide frame(s) across "
+                f"[+] Rendered {rendered_count} unique slide frame(s){wb_note} across "
                 f"{len(segments)} timeline segment(s)."
             )
 
         concat_path = os.path.join(work_dir, "slides_concat.txt")
         return write_ffmpeg_concat_file(segments, concat_path)
     finally:
+        for img, _box, _nat in base_page_cache.values():
+            try:
+                img.close()
+            except Exception:
+                pass
         for doc in open_pdf_docs.values():
             try:
                 doc.close()

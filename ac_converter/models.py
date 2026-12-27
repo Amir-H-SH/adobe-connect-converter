@@ -159,7 +159,7 @@ class TimelineClip:
 
 @dataclass(slots=True)
 class SlideSegment:
-    """Represents a single active slide/page displayed during [start_ms, end_ms)."""
+    """Represents a single active slide/page (with optional whiteboard overlay) during [start_ms, end_ms)."""
 
     start_ms: int
     end_ms: int
@@ -168,6 +168,8 @@ class SlideSegment:
     rotation: int = 0    # degrees (0, 90, 180, 270)
     title: str = ""
     image_path: str = ""
+    wb_shapes: list[dict[str, Any]] = field(default_factory=list)
+    wb_native_size: tuple[float, float] = (0.0, 0.0)
 
     @property
     def duration_ms(self) -> int:

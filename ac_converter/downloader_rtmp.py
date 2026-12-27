@@ -1044,15 +1044,28 @@ def _play_stream_to_handler(
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, float, float | None], None] | None = None,
     log_fn: Callable[[str], None] | None = None,
+    start_ms: float = 0.0,
+    state_out: dict[str, Any] | None = None,
 ) -> int:
-    """Play a recorded stream on an open RTMPClient until completion."""
+    """Play a recorded stream on an open RTMPClient from `start_ms` until completion."""
     stream_id = client.create_stream(log_fn=log_fn)
+    eof_seen = False
+    completed = False
+    duration_ms = 0.0
+    bytes_seen = 0
+    data_events_seen = 0
+    last_progress_t = 0.0
+    last_status_note = ""
+    last_ts_seen = int(max(0.0, start_ms))
+    last_seek_ts = -1
+    seek_attempts = 0
+
     try:
         client.send_command(
             "play",
             None,
             stream_name,
-            0.0,
+            float(max(0.0, start_ms)),
             -1.0,
             True,
             csid=8,
@@ -1061,15 +1074,10 @@ def _play_stream_to_handler(
         )
         client.send_set_buffer_length(stream_id, buffer_ms=36000000)
 
-        eof_seen = False
-        duration_ms = 0.0
-        bytes_seen = 0
-        data_events_seen = 0
-        last_progress_t = 0.0
-        last_status_note = ""
-
         def _handle_single(mtype: int, ts: int, data: bytes) -> str | None:
-            nonlocal duration_ms, bytes_seen, data_events_seen, last_progress_t
+            nonlocal duration_ms, bytes_seen, data_events_seen, last_progress_t, last_ts_seen, completed
+            if ts > last_ts_seen:
+                last_ts_seen = ts
             if mtype in (8, 9):
                 on_media_packet(mtype, ts, data)
                 bytes_seen += len(data)
@@ -1081,18 +1089,25 @@ def _play_stream_to_handler(
                     head = vals[0]
                     if head == "onPlayStatus" and len(vals) > 1 and isinstance(vals[1], dict):
                         if vals[1].get("code") == "NetStream.Play.Complete":
+                            completed = True
                             return "complete"
                     if head == "onMetaData" and len(vals) > 1 and isinstance(vals[1], dict):
                         dur = vals[1].get("duration")
                         if isinstance(dur, (int, float)) and dur > 0:
                             duration_ms = float(dur) * 1000.0
-                    if head == "playEvent" and len(vals) >= 2 and vals[1] == "__stop__":
-                        stop_marker = True
+                    if head == "playEvent":
+                        if len(vals) >= 2 and vals[1] == "__stop__":
+                            stop_marker = True
+                        elif len(vals) >= 2 and isinstance(vals[1], dict):
+                            ev_t = vals[1].get("time")
+                            if isinstance(ev_t, (int, float)) and int(ev_t) > last_ts_seen:
+                                last_ts_seen = int(ev_t)
                 if on_data_packet:
                     on_data_packet(ts, data, vals)
                 else:
                     on_media_packet(mtype, ts, data)
                 if stop_marker:
+                    completed = True
                     return "complete"
 
             if progress_cb:
@@ -1103,37 +1118,47 @@ def _play_stream_to_handler(
                     progress_cb(bytes_seen, ts, duration_ms, pct)
             return None
 
-        buffer_nudges = 0
-        last_ts_seen = 0
-
         while True:
             if cancel_event and cancel_event.is_set():
                 raise RTMPCancelledError("Cancelled by user.")
 
             try:
                 msg_type, ts, sid, payload = client.read_message(
-                    idle_timeout=4.0 if eof_seen else 25.0
+                    idle_timeout=4.0 if eof_seen else 20.0
                 )
                 if ts > last_ts_seen:
                     last_ts_seen = ts
             except TimeoutError:
                 if eof_seen:
+                    completed = True
                     break
+                # AMS 5 caps VOD buffer delivery around ~1 hour (~3600s); seek forward to fetch next window.
                 if (
-                    data_events_seen > 0
+                    (data_events_seen > 0 or bytes_seen > 0)
                     and duration_ms > 0
                     and last_ts_seen < (duration_ms - 5000.0)
-                    and buffer_nudges < 2
+                    and last_ts_seen > last_seek_ts
+                    and seek_attempts < 6
                 ):
-                    buffer_nudges += 1
+                    seek_attempts += 1
+                    last_seek_ts = last_ts_seen
+                    next_ms = float(last_ts_seen + 50)
+                    if log_fn:
+                        log_fn(
+                            f"[*] Stream '{stream_name}' paused at {last_ts_seen / 1000:.1f}s "
+                            f"/ {duration_ms / 1000:.1f}s; seeking forward..."
+                        )
+                    client.send_command(
+                        "seek",
+                        None,
+                        next_ms,
+                        csid=8,
+                        msg_stream_id=stream_id,
+                        track_tx=False,
+                    )
                     client.send_set_buffer_length(stream_id, buffer_ms=36000000)
                     continue
-                if data_events_seen > 0:
-                    if log_fn and duration_ms > 0 and last_ts_seen < (duration_ms - 10000.0):
-                        log_fn(
-                            f"[-] Stream '{stream_name}' timed out at {last_ts_seen / 1000:.1f}s "
-                            f"/ {duration_ms / 1000:.1f}s; continuing with collected events."
-                        )
+                if data_events_seen > 0 or bytes_seen > 0:
                     break
                 raise RTMPError(f"Timed out receiving stream '{stream_name}'.")
             except EOFError as e:
@@ -1168,6 +1193,7 @@ def _play_stream_to_handler(
                     desc = str(vals[3].get("description", ""))
                     last_status_note = f"{code}: {desc}".strip(": ")
                     if code in ("NetStream.Play.Stop", "NetStream.Play.Complete"):
+                        completed = True
                         break
                     if code in ("NetStream.Play.StreamNotFound", "NetStream.Play.Failed"):
                         raise RTMPStreamNotFoundError(f"{code}: {desc}")
@@ -1191,6 +1217,10 @@ def _play_stream_to_handler(
 
         return bytes_seen
     finally:
+        if state_out is not None:
+            state_out["completed"] = completed or eof_seen
+            state_out["duration_ms"] = duration_ms
+            state_out["last_ts_ms"] = last_ts_seen
         client.delete_stream(stream_id)
 
 
@@ -1201,35 +1231,136 @@ def _download_data_stream_events(
     log_fn: Callable[[str], None] | None = None,
     reconnect_fn: Callable[[], RTMPClient] | None = None,
 ) -> tuple[list[dict[str, Any]], str, RTMPClient]:
-    """Download a data-only RTMP stream (mainstream or ftcontent*) into structured JSON events."""
+    """
+    Download a data-only RTMP stream (mainstream or ftcontent*) into structured JSON events.
+    Automatically continues across 1-hour AMS 5 buffer boundaries using seek and fresh play(start_ms).
+    """
     events: list[dict[str, Any]] = []
     active_client = client
     last_err: Exception | None = None
     consecutive_drops = 0
-
-    def _on_data(ts: int, _raw: bytes, vals: list[Any]) -> None:
-        if not vals:
-            return
-        events.append({"time_ms": int(ts), "values": _to_json_safe(vals)})
 
     def _on_media(_mtype: int, _ts: int, _data: bytes) -> None:
         pass
 
     for cand_name, cand_prefix in name_candidates:
         events.clear()
+        seen_play_ids: set[int] = set()
+        max_ts_collected = -1
+
+        def _make_data_cb(min_ts_filter: int):
+            def _on_data(ts: int, _raw: bytes, vals: list[Any]) -> None:
+                nonlocal max_ts_collected
+                if not vals:
+                    return
+                ts_i = int(ts)
+                # Deduplicate overlapping events when resuming from a seek/start_ms
+                if min_ts_filter >= 0:
+                    if vals[0] in ("|RtmpSampleAccess", "onStatus", "onMetaData"):
+                        return
+                    if vals[0] == "playEvent" and len(vals) >= 2 and vals[1] == "__start__":
+                        return
+                    if vals[0] == "playEvent" and len(vals) >= 2 and isinstance(vals[1], dict):
+                        pid = vals[1].get("id")
+                        if isinstance(pid, (int, float)) and int(pid) > 0:
+                            if int(pid) in seen_play_ids:
+                                return
+                        elif ts_i <= min_ts_filter:
+                            return
+                    elif ts_i <= min_ts_filter:
+                        return
+
+                if vals[0] == "playEvent" and len(vals) >= 2 and isinstance(vals[1], dict):
+                    pid = vals[1].get("id")
+                    if isinstance(pid, (int, float)) and int(pid) > 0:
+                        seen_play_ids.add(int(pid))
+                    ev_t = vals[1].get("time")
+                    if isinstance(ev_t, (int, float)) and int(ev_t) > max_ts_collected:
+                        max_ts_collected = int(ev_t)
+                if ts_i > max_ts_collected:
+                    max_ts_collected = ts_i
+
+                events.append({"time_ms": ts_i, "values": _to_json_safe(vals)})
+
+            return _on_data
+
         try:
             if log_fn:
                 log_fn(f"[*] Fetching RTMPS data stream: {cand_name}")
+            state: dict[str, Any] = {}
             _play_stream_to_handler(
                 active_client,
                 cand_name,
                 on_media_packet=_on_media,
-                on_data_packet=_on_data,
+                on_data_packet=_make_data_cb(-1),
                 cancel_event=cancel_event,
                 log_fn=log_fn,
+                start_ms=0.0,
+                state_out=state,
             )
-            if events:
-                return events, cand_prefix, active_client
+            if not events:
+                continue
+
+            # If stream ended early (e.g. >1h AMS throttle where in-stream seek stalled),
+            # resume on a new NetStream starting from the last collected timestamp.
+            dur_ms = float(state.get("duration_ms", 0.0) or 0.0)
+            resume_tries = 0
+            while (
+                not state.get("completed")
+                and dur_ms > 0.0
+                and max_ts_collected < (dur_ms - 5000.0)
+                and resume_tries < 6
+            ):
+                resume_tries += 1
+                prev_max = max_ts_collected
+                resume_at = float(max(0, prev_max - 1000))
+                if log_fn:
+                    log_fn(
+                        f"[*] Resuming '{cand_name}' from {prev_max / 1000:.1f}s "
+                        f"/ {dur_ms / 1000:.1f}s (part #{resume_tries + 1})..."
+                    )
+                state2: dict[str, Any] = {}
+                try:
+                    _play_stream_to_handler(
+                        active_client,
+                        cand_name,
+                        on_media_packet=_on_media,
+                        on_data_packet=_make_data_cb(prev_max),
+                        cancel_event=cancel_event,
+                        log_fn=log_fn,
+                        start_ms=resume_at,
+                        state_out=state2,
+                    )
+                except RTMPCancelledError:
+                    raise
+                except Exception as res_err:
+                    if reconnect_fn:
+                        if log_fn:
+                            log_fn(f"[-] Reconnecting to resume '{cand_name}' ({res_err})...")
+                        active_client.close()
+                        active_client = reconnect_fn()
+                        _play_stream_to_handler(
+                            active_client,
+                            cand_name,
+                            on_media_packet=_on_media,
+                            on_data_packet=_make_data_cb(prev_max),
+                            cancel_event=cancel_event,
+                            log_fn=log_fn,
+                            start_ms=resume_at,
+                            state_out=state2,
+                        )
+                    else:
+                        break
+                state = state2
+                if max_ts_collected <= prev_max:
+                    if log_fn:
+                        log_fn(
+                            f"[-] Stream '{cand_name}' could not advance past "
+                            f"{max_ts_collected / 1000:.1f}s / {dur_ms / 1000:.1f}s; continuing."
+                        )
+                    break
+
+            return events, cand_prefix, active_client
         except RTMPStreamNotFoundError as e:
             last_err = e
             continue
@@ -1461,11 +1592,16 @@ def download_recording_via_rtmps(
                 ])
             )
             try:
+                def _reconnect_pod() -> RTMPClient:
+                    c_new, _ = _connect_single_candidate(meta, active_candidate, cancel_event=cancel_event)
+                    return c_new
+
                 pod_events, _, client = _download_data_stream_events(
                     client,
                     pod_cands,
                     cancel_event=cancel_event,
                     log_fn=log_fn,
+                    reconnect_fn=_reconnect_pod,
                 )
                 pod_json_path = os.path.join(work_dir, f"{base_lower}.json")
                 with open(pod_json_path, "w", encoding="utf-8") as pf:

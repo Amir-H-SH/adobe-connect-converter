@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import glob
 import json
 import os
@@ -12,6 +13,10 @@ from .models import ContentAsset, SessionTimeline, SlideSegment, TimelineClip
 
 MEMENTO_KV_RE = re.compile(r"\|([A-Za-z0-9_]+)-([^|]*)")
 SO_CTID_RE = re.compile(r"/(\d+)_")
+WB_PAGE_RE = re.compile(r"^set_WB_So_(\d+)$")
+
+WB_STROKE_COALESCE_MS = 250
+PAUSE_GAP_MERGE_THRESHOLD_MS = 2000
 
 
 def parse_pdf_memento(memento: str) -> tuple[int, int]:
@@ -79,7 +84,6 @@ def _extract_ppt_change(changes: list[dict[str, Any]]) -> tuple[int | None, str 
             title = new_val.strip()
 
     if slide_idx is None and anim_slide_idx is not None:
-        # Only fall back to animationState when no explicit slideIndex was sent in this batch
         has_only_volume = all(
             isinstance(ch, dict) and ch.get("name") in ("volume", "changedBy", "isPlaying")
             for ch in changes
@@ -90,13 +94,152 @@ def _extract_ppt_change(changes: list[dict[str, Any]]) -> tuple[int | None, str 
     return slide_idx, title
 
 
+class TimeCompactor:
+    """
+    Maps raw recording timestamps onto a Pause/Resume-compacted playback timeline.
+    When a session has only 1 continuous epoch, acts as an identity mapping.
+    """
+
+    def __init__(self, active_epochs: list[tuple[int, int]]):
+        merged: list[tuple[int, int]] = []
+        for s, e in sorted(active_epochs):
+            s_i = max(0, int(s))
+            e_i = max(s_i, int(e))
+            if e_i <= s_i:
+                continue
+            if merged and s_i <= merged[-1][1] + PAUSE_GAP_MERGE_THRESHOLD_MS:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e_i))
+            else:
+                merged.append((s_i, e_i))
+
+        self.epochs: list[tuple[int, int]] = merged
+        self.out_starts: list[int] = []
+        acc = 0
+        for s, e in self.epochs:
+            self.out_starts.append(acc)
+            acc += (e - s)
+        self.total_ms: int = acc
+
+    @property
+    def is_compacted(self) -> bool:
+        return len(self.epochs) >= 2
+
+    def map_ms(self, raw_ms: int) -> int:
+        if not self.epochs:
+            return max(0, int(raw_ms))
+        t = int(raw_ms)
+        if t <= self.epochs[0][0]:
+            return 0
+        for idx, (s, e) in enumerate(self.epochs):
+            if t < s:
+                # Inside pause gap before epoch `idx` -> snap cleanly to seam
+                return self.out_starts[idx]
+            if s <= t <= e:
+                return self.out_starts[idx] + (t - s)
+        return self.total_ms
+
+
+def _normalize_pod_stream(
+    pod_events: list[dict[str, Any]],
+) -> tuple[str, int, int, list[dict[str, Any]]]:
+    """
+    Inspect a single pod stream JSON (e.g. ftcontent9.json) and convert all its events
+    from stream-local `time_ms` to global session timestamps using `playEvent.time`.
+
+    Returns:
+        (pod_so_key, epoch_start_ms, epoch_end_ms, normalized_events)
+    """
+    pod_so_key = "default_content_pod"
+    epoch_start_ms: int | None = None
+    meta_dur_ms = 0
+    max_local_ms = 0
+
+    for ev in pod_events:
+        local_ms = max(0, int(ev.get("time_ms", 0)))
+        if local_ms > max_local_ms:
+            max_local_ms = local_ms
+
+        vals = ev.get("values")
+        if not isinstance(vals, list) or not vals:
+            continue
+
+        head = vals[0]
+        if head == "onMetaData" and len(vals) > 1 and isinstance(vals[1], dict):
+            dur = vals[1].get("duration")
+            if isinstance(dur, (int, float)) and dur > 0:
+                meta_dur_ms = max(meta_dur_ms, int(round(float(dur) * 1000.0)))
+        elif head == "playEvent" and len(vals) >= 2 and isinstance(vals[1], dict):
+            ev_t = vals[1].get("time")
+            if epoch_start_ms is None and isinstance(ev_t, (int, float)) and ev_t >= 0:
+                # Only treat first playEvent time as epoch start if it clearly reflects an offset (> 2s)
+                # or local_ms == 0; small initial startup offsets (< 2s) at t=0 stay anchored at 0.
+                inferred = max(0, int(round(float(ev_t))) - local_ms)
+                epoch_start_ms = 0 if inferred < 2000 else inferred
+
+            if len(vals) >= 4 and vals[2] == "__registerSo__" and isinstance(vals[3], list):
+                for entry in vals[3]:
+                    if isinstance(entry, dict) and entry.get("soEventName") == "setContentSo":
+                        so_name = str(entry.get("soName", "")).strip()
+                        if so_name:
+                            pod_so_key = so_name
+
+    start_ms = epoch_start_ms if epoch_start_ms is not None else 0
+    local_span = max(meta_dur_ms, max_local_ms)
+    end_ms = start_ms + local_span
+
+    norm_events: list[dict[str, Any]] = []
+    for ev in pod_events:
+        local_ms = max(0, int(ev.get("time_ms", 0)))
+        vals = ev.get("values")
+        if not isinstance(vals, list) or not vals:
+            continue
+
+        # Initial state dump at local_ms == 0 applies atomically at epoch start_ms;
+        # subsequent events in resumed epochs prefer exact global playEvent.time.
+        if local_ms == 0:
+            global_ms = start_ms
+        else:
+            global_ms = start_ms + local_ms
+            if start_ms > 0 and vals[0] == "playEvent" and len(vals) >= 2 and isinstance(vals[1], dict):
+                ev_t = vals[1].get("time")
+                if isinstance(ev_t, (int, float)) and ev_t >= start_ms:
+                    global_ms = int(round(float(ev_t)))
+
+        if global_ms > end_ms:
+            end_ms = global_ms
+
+        norm_events.append({"time_ms": global_ms, "values": vals})
+
+    return pod_so_key, start_ms, end_ms, norm_events
+
+
+def _snapshot_wb_shapes(shapes_dict: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a depth-sorted snapshot list of active whiteboard shapes."""
+    if not shapes_dict:
+        return []
+    ordered = sorted(
+        shapes_dict.values(),
+        key=lambda sh: (float(sh.get("depth", 0.0) or 0.0), str(sh.get("__id__", ""))),
+    )
+    return [copy.deepcopy(sh) for sh in ordered]
+
+
+def _wb_signature(shapes_list: list[dict[str, Any]]) -> str:
+    """Fast deterministic signature for comparing whether two whiteboard states are identical."""
+    if not shapes_list:
+        return ""
+    return json.dumps(shapes_list, sort_keys=True, separators=(",", ":"))
+
+
 def parse_pod_slide_events(
     pod_events: list[dict[str, Any]],
     contents: dict[str, ContentAsset] | None = None,
     total_duration_ms: int = 0,
+    compactor: TimeCompactor | None = None,
 ) -> tuple[list[SlideSegment], int]:
     """
-    Reconstruct the chronological slide timeline from a pod stream (e.g. ftcontent1.json).
+    Reconstruct the chronological slide + whiteboard timeline from one or more merged
+    pod streams (e.g. ftcontent1.json + ftcontent5.json + ...).
 
     Returns:
         (segments, max_observed_ms)
@@ -111,32 +254,55 @@ def parse_pod_slide_events(
     title_by_ct: dict[str, str] = {}
     so_ct_map: dict[str, str] = {}
 
-    # Raw state transitions: list of (time_ms, ct_id, page_index, rotation, title)
-    transitions: list[tuple[int, str, int, int, str]] = []
+    # Whiteboard state: wb_shapes[ct_id][page_index][shape_id] = shape_dict
+    wb_shapes: dict[str, dict[int, dict[str, dict[str, Any]]]] = {}
+    wb_native_size_by_ct: dict[str, tuple[float, float]] = {}
 
-    def _record_state(ts_ms: int) -> None:
+    # Raw transitions: (time_ms, ct_id, page_index, rotation, title, wb_snapshot, wb_sig, wb_native_size)
+    transitions: list[tuple[int, str, int, int, str, list[dict[str, Any]], str, tuple[float, float]]] = []
+
+    def _map_t(raw_ms: int) -> int:
+        return compactor.map_ms(raw_ms) if compactor is not None else max(0, int(raw_ms))
+
+    def _record_state(raw_ts_ms: int) -> None:
+        ts_ms = _map_t(raw_ts_ms)
         if active_ct_id:
             pg = page_by_ct.get(active_ct_id, 0)
             rot = rot_by_ct.get(active_ct_id, 0)
             title = title_by_ct.get(active_ct_id, "")
             if not title and active_ct_id in contents:
                 title = contents[active_ct_id].name
-            state = (ts_ms, active_ct_id, pg, rot, title)
+            page_shapes = wb_shapes.get(active_ct_id, {}).get(pg, {})
+            snap = _snapshot_wb_shapes(page_shapes)
+            sig = _wb_signature(snap)
+            nsize = wb_native_size_by_ct.get(active_ct_id, (0.0, 0.0))
+            state = (ts_ms, active_ct_id, pg, rot, title, snap, sig, nsize)
         else:
-            state = (ts_ms, "", 0, 0, "")
+            state = (ts_ms, "", 0, 0, "", [], "", (0.0, 0.0))
 
-        # Coalesce multiple updates that occur at the exact same timestamp
-        if transitions and transitions[-1][0] == ts_ms:
-            transitions[-1] = state
-        else:
-            transitions.append(state)
+        # Coalesce multiple updates at the exact same timestamp, or rapid whiteboard-only strokes
+        # within WB_STROKE_COALESCE_MS on the same slide/page.
+        if transitions:
+            prev = transitions[-1]
+            if prev[0] == ts_ms:
+                transitions[-1] = state
+                return
+            if (
+                prev[1:4] == state[1:4]
+                and prev[6] != state[6]
+                and (ts_ms - prev[0]) < WB_STROKE_COALESCE_MS
+            ):
+                transitions[-1] = (prev[0], state[1], state[2], state[3], state[4] or prev[4], state[5], state[6], state[7])
+                return
+
+        transitions.append(state)
 
     sorted_events = sorted(pod_events, key=lambda e: int(e.get("time_ms", 0)))
 
     for ev in sorted_events:
-        ts_ms = max(0, int(ev.get("time_ms", 0)))
-        if ts_ms > max_event_ms:
-            max_event_ms = ts_ms
+        raw_ts_ms = max(0, int(ev.get("time_ms", 0)))
+        if raw_ts_ms > max_event_ms:
+            max_event_ms = raw_ts_ms
 
         vals = ev.get("values")
         if not isinstance(vals, list) or not vals:
@@ -152,7 +318,7 @@ def parse_pod_slide_events(
         if head != "playEvent" or len(vals) < 4:
             continue
 
-        event_kind = vals[2]
+        event_kind = str(vals[2])
         payload = vals[3]
 
         if event_kind == "__registerSo__" and isinstance(payload, list):
@@ -183,7 +349,7 @@ def parse_pod_slide_events(
                 active_ct_id = new_ct
                 ct_changed = True
             if ct_changed:
-                _record_state(ts_ms)
+                _record_state(raw_ts_ms)
             continue
 
         if event_kind == "setPdfContentSo" and isinstance(payload, list):
@@ -198,7 +364,7 @@ def parse_pod_slide_events(
                         page_by_ct[target_ct] = pg
                         rot_by_ct[target_ct] = rot
                         if active_ct_id == target_ct:
-                            _record_state(ts_ms)
+                            _record_state(raw_ts_ms)
             continue
 
         if event_kind == "setPptLoaderSo" and isinstance(payload, list):
@@ -209,30 +375,94 @@ def parse_pod_slide_events(
             if target_ct and slide_idx is not None:
                 page_by_ct[target_ct] = slide_idx
                 if active_ct_id == target_ct:
-                    _record_state(ts_ms)
+                    _record_state(raw_ts_ms)
             continue
 
-    effective_end_ms = max(total_duration_ms, meta_duration_ms, max_event_ms)
+        if event_kind == "setWBSo" and isinstance(payload, list):
+            target_ct = active_ct_id or so_ct_map.get("setWBSo", "")
+            if target_ct:
+                cur_w, cur_h = wb_native_size_by_ct.get(target_ct, (0.0, 0.0))
+                size_updated = False
+                for ch in payload:
+                    if not isinstance(ch, dict):
+                        continue
+                    cname = ch.get("name")
+                    nval = ch.get("newValue")
+                    if cname == "nativeWidth" and isinstance(nval, (int, float)) and nval > 0:
+                        cur_w = float(nval)
+                        size_updated = True
+                    elif cname == "nativeHeight" and isinstance(nval, (int, float)) and nval > 0:
+                        cur_h = float(nval)
+                        size_updated = True
+                    elif cname == "currentPage" and isinstance(nval, (int, float)):
+                        # Use setWBSo.currentPage for standalone whiteboards (non-PDF)
+                        asset = contents.get(target_ct)
+                        if asset and (asset.content_type or "").lower() == "wb":
+                            page_by_ct[target_ct] = max(0, int(nval))
+                            if active_ct_id == target_ct:
+                                _record_state(raw_ts_ms)
+                if size_updated:
+                    wb_native_size_by_ct[target_ct] = (cur_w, cur_h)
+            continue
+
+        m_wb = WB_PAGE_RE.match(event_kind)
+        if m_wb and isinstance(payload, list):
+            target_ct = active_ct_id or so_ct_map.get(event_kind, "") or so_ct_map.get("setWBSo", "")
+            if not target_ct:
+                continue
+            wb_page = int(m_wb.group(1))
+            ct_pages = wb_shapes.setdefault(target_ct, {})
+            page_dict = ct_pages.setdefault(wb_page, {})
+            changed = False
+
+            for ch in payload:
+                if not isinstance(ch, dict):
+                    continue
+                sid = str(ch.get("name", ""))
+                if not sid or sid in ("lastDepthOnPage", "tID", "uID"):
+                    continue
+                code = str(ch.get("code", ""))
+                nval = ch.get("newValue")
+
+                if code == "delete" or nval is None:
+                    if sid in page_dict:
+                        del page_dict[sid]
+                        changed = True
+                elif isinstance(nval, dict) and (
+                    "type" in nval or "pts" in nval or ("x" in nval and "y" in nval)
+                ):
+                    sh_copy = copy.deepcopy(nval)
+                    sh_copy["__id__"] = sid
+                    page_dict[sid] = sh_copy
+                    changed = True
+
+            if changed and active_ct_id == target_ct and page_by_ct.get(target_ct, 0) == wb_page:
+                _record_state(raw_ts_ms)
+            continue
+
+    if compactor is not None:
+        effective_end_ms = max(compactor.total_ms, total_duration_ms)
+    else:
+        effective_end_ms = max(total_duration_ms, meta_duration_ms, max_event_ms)
+
     if not transitions:
         return [], effective_end_ms
 
-    # Merge consecutive identical visual states (e.g. repeated slideIndex=0 or scroll-only memento)
-    deduped: list[tuple[int, str, int, int, str]] = []
+    # Merge consecutive identical visual states (same ct_id, page, rotation, AND whiteboard signature)
+    deduped: list[tuple[int, str, int, int, str, list[dict[str, Any]], str, tuple[float, float]]] = []
     for item in transitions:
-        if deduped and deduped[-1][1:4] == item[1:4]:
-            # Keep earlier start_ms, update title if previously empty
+        if deduped and deduped[-1][1:4] == item[1:4] and deduped[-1][6] == item[6]:
             if not deduped[-1][4] and item[4]:
                 prev = deduped[-1]
-                deduped[-1] = (prev[0], prev[1], prev[2], prev[3], item[4])
+                deduped[-1] = (prev[0], prev[1], prev[2], prev[3], item[4], prev[5], prev[6], prev[7])
             continue
         deduped.append(item)
 
-    # Ensure timeline starts at t=0 (prepend blank if first slide appears later)
     if deduped[0][0] > 0:
-        deduped.insert(0, (0, "", 0, 0, ""))
+        deduped.insert(0, (0, "", 0, 0, "", [], "", (0.0, 0.0)))
 
     segments: list[SlideSegment] = []
-    for idx, (t_start, ct_id, pg, rot, title) in enumerate(deduped):
+    for idx, (t_start, ct_id, pg, rot, title, wb_snap, _sig, wb_nsize) in enumerate(deduped):
         t_end = deduped[idx + 1][0] if idx + 1 < len(deduped) else effective_end_ms
         if t_end <= t_start:
             continue
@@ -244,6 +474,8 @@ def parse_pod_slide_events(
                 page_index=pg,
                 rotation=rot,
                 title=title,
+                wb_shapes=wb_snap,
+                wb_native_size=wb_nsize,
             )
         )
 
@@ -298,10 +530,8 @@ def build_session_timeline(
       - an RTMPS v2 work directory (`manifest.json`, `mainstream.json`, `ftcontent*.json`, `*.flv`)
       - a local extracted ZIP directory (`mainstream.xml`, `*.flv`)
 
-    Args:
-        work_dir: Directory containing downloaded/extracted meeting files.
-        probe_fn: Optional media prober `(filepath) -> (has_audio, has_video, duration_sec)`.
-                  If omitted, all FLV files >= 1 KB are included using XML/manifest timestamps.
+    Automatically merges multi-part Pause/Resume `ftcontent*.json` streams using global
+    timestamps and compacts paused dead-air gaps so duration matches Adobe Connect's player.
     """
     manifest_path = os.path.join(work_dir, "manifest.json")
     mainstream_json_path = os.path.join(work_dir, "mainstream.json")
@@ -422,24 +652,82 @@ def build_session_timeline(
             )
         )
 
-    # Pick the richest FtContent pod stream for slide reconstruction
-    best_slides: list[SlideSegment] = []
+    # Load and group all FtContent* pod files by their Share pod ID (e.g. presenters/all/20_Content)
+    pod_groups: dict[str, list[tuple[int, int, list[dict[str, Any]]]]] = {}
     for pod_file in pod_event_files:
         if "ftcontent" not in os.path.basename(pod_file).lower():
             continue
         with open(pod_file, "r", encoding="utf-8") as pf:
-            pod_events = json.load(pf)
-        segs, pod_max_ms = parse_pod_slide_events(pod_events, contents=contents, total_duration_ms=max_ms)
-        max_ms = max(max_ms, pod_max_ms)
-        if len(segs) > len(best_slides):
-            best_slides = segs
+            raw_pod_events = json.load(pf)
+        pod_key, ep_s, ep_e, norm_evs = _normalize_pod_stream(raw_pod_events)
+        pod_groups.setdefault(pod_key, []).append((ep_s, ep_e, norm_evs))
 
-    # Extend the final slide segment if media duration exceeds pod duration
+    # Pick the richest Share pod group (merging all its Pause/Resume epochs chronologically)
+    best_group_entries: list[tuple[int, int, list[dict[str, Any]]]] = []
+    best_group_score = -1
+    for entries in pod_groups.values():
+        score = sum(len(evs) for _, _, evs in entries)
+        if score > best_group_score:
+            best_group_score = score
+            best_group_entries = entries
+
+    # Build Pause/Resume time compactor when multiple distinct pod epochs exist
+    compactor: TimeCompactor | None = None
+    if len(best_group_entries) >= 2:
+        active_intervals: list[tuple[int, int]] = [(s, e) for s, e, _ in best_group_entries]
+        for clip in audio_clips + video_clips:
+            c_end = clip.end_ms if clip.end_ms is not None else (clip.start_ms + int(round(clip.duration_s * 1000.0)))
+            if c_end > clip.start_ms:
+                active_intervals.append((clip.start_ms, c_end))
+
+        cand_compactor = TimeCompactor(active_intervals)
+        if cand_compactor.is_compacted:
+            compactor = cand_compactor
+            raw_span_s = max_ms / 1000.0
+            comp_s = compactor.total_ms / 1000.0
+            removed_s = max(0.0, raw_span_s - comp_s)
+            if log_fn:
+                log_fn(
+                    f"[*] Detected {len(compactor.epochs)} recording segments (Pause/Resume); "
+                    f"compacted {removed_s:.1f}s of pause gaps -> active duration {comp_s:.1f}s."
+                )
+
+    best_slides: list[SlideSegment] = []
+    if best_group_entries:
+        merged_pod_events: list[dict[str, Any]] = []
+        for _ep_s, ep_e, evs in sorted(best_group_entries, key=lambda x: x[0]):
+            merged_pod_events.extend(evs)
+            if compactor is None:
+                max_ms = max(max_ms, ep_e)
+
+        target_dur = compactor.total_ms if compactor is not None else max_ms
+        best_slides, parsed_end_ms = parse_pod_slide_events(
+            merged_pod_events,
+            contents=contents,
+            total_duration_ms=target_dur,
+            compactor=compactor,
+        )
+        if compactor is not None:
+            max_ms = compactor.total_ms
+        else:
+            max_ms = max(max_ms, parsed_end_ms)
+
+    # Apply Pause/Resume compaction to audio and screenshare clip positions
+    if compactor is not None:
+        for clip in audio_clips + video_clips:
+            new_start = compactor.map_ms(clip.start_ms)
+            if clip.end_ms is not None:
+                new_end = compactor.map_ms(clip.end_ms)
+                clip.end_ms = max(new_start, new_end)
+            elif clip.duration_s > 0:
+                clip.end_ms = new_start + int(round(clip.duration_s * 1000.0))
+            clip.start_ms = new_start
+            if clip.end_ms is not None:
+                max_ms = max(max_ms, clip.end_ms)
+
     if best_slides and max_ms > best_slides[-1].end_ms:
         best_slides[-1].end_ms = max_ms
 
-    # Keep recording origin at t=0 whenever slides exist so audio and slides stay locked to the same clock.
-    # For pure legacy audio/screenshare ZIPs without slides, shift by earliest media start as in v1.
     has_real_slides = any(seg.ct_id for seg in best_slides)
     if has_real_slides:
         base_start_ms = 0

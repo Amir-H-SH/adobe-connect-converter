@@ -314,5 +314,127 @@ class TestRTMPClient(unittest.TestCase):
             t.join(timeout=3)
 
 
+
+    def test_long_data_stream_resumes_via_seek_past_one_hour(self) -> None:
+        """Simulates AMS 5 pausing a >1h mainstream at 3650s and resuming to __stop__ on seek."""
+        ready = threading.Event()
+        port_holder: list[int] = []
+
+        def run_server() -> None:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port_holder.append(srv.getsockname()[1])
+            ready.set()
+            conn, _ = srv.accept()
+            buf = bytearray()
+            try:
+                assert _srv_recv_exact(conn, 1, buf) == b"\x03"
+                c1 = _srv_recv_exact(conn, 1536, buf)
+                s1 = b"\x00" * 8 + b"\x44" * 1528
+                conn.sendall(b"\x03" + s1 + c1)
+                assert _srv_recv_exact(conn, 1536, buf) == s1
+
+                in_cs = 128
+                states: dict[int, list] = {}
+                next_sid = 1
+
+                def read_msg():
+                    nonlocal in_cs
+                    while True:
+                        b0 = _srv_recv_exact(conn, 1, buf)[0]
+                        fmt = (b0 >> 6) & 3
+                        csid = b0 & 0x3F
+                        st = states.setdefault(csid, [0, 0, 0, 0, bytearray()])
+                        if fmt == 0:
+                            h = _srv_recv_exact(conn, 11, buf)
+                            st[0] = (h[0] << 16) | (h[1] << 8) | h[2]
+                            st[1] = (h[3] << 16) | (h[4] << 8) | h[5]
+                            st[2] = h[6]
+                            st[3] = struct.unpack("<I", h[7:11])[0]
+                            st[4].clear()
+                        rem = st[1] - len(st[4])
+                        st[4].extend(_srv_recv_exact(conn, min(rem, in_cs), buf))
+                        if len(st[4]) == st[1]:
+                            data = bytes(st[4])
+                            st[4].clear()
+                            if st[2] == 1:
+                                in_cs = struct.unpack(">I", data[:4])[0]
+                                continue
+                            return st[2], st[0], st[3], data
+
+                while True:
+                    try:
+                        mtype, ts, msid, data = read_msg()
+                    except EOFError:
+                        break
+                    if mtype != 20:
+                        continue
+                    vals = rd.amf0_decode_all(data)
+                    cmd, tx = vals[0], vals[1]
+                    if cmd == "connect":
+                        res = rd.amf0_encode_many("_result", tx, {}, {"code": "NetConnection.Connect.Success"})
+                        _srv_send_chunked(conn, 3, 20, 0, res)
+                    elif cmd == "createStream":
+                        sid = next_sid
+                        next_sid += 1
+                        res = rd.amf0_encode_many("_result", tx, None, float(sid))
+                        _srv_send_chunked(conn, 3, 20, 0, res)
+                    elif cmd == "play":
+                        sname = vals[3]
+                        start_arg = float(vals[4]) if len(vals) > 4 else 0.0
+                        if sname == "mainstream" and start_arg == 0.0:
+                            meta_pkt = rd.amf0_encode_many("onMetaData", {"duration": 5500.0})
+                            e1 = rd.amf0_encode_many("playEvent", {"id": 10.0, "time": 1000.0}, "streamAdded", [{"streamName": "/cameraVoip_0_3"}])
+                            e2 = rd.amf0_encode_many("playEvent", {"id": 20.0, "time": 3650000.0}, "tick")
+                            _srv_send_chunked(conn, 5, 18, msid, meta_pkt, ts=0)
+                            _srv_send_chunked(conn, 5, 18, msid, e1, ts=1000)
+                            _srv_send_chunked(conn, 5, 18, msid, e2, ts=3650000)
+                            # Deliberately pause here (no Stop/EOF) to trigger client seek!
+                        elif sname == "mainstream" and start_arg > 0.0:
+                            e3 = rd.amf0_encode_many("playEvent", {"id": 30.0, "time": 4200000.0}, "streamAdded", [{"streamName": "/cameraVoip_0_23"}])
+                            stop_ev = rd.amf0_encode_many("playEvent", "__stop__")
+                            _srv_send_chunked(conn, 5, 18, msid, e3, ts=4200000)
+                            _srv_send_chunked(conn, 5, 18, msid, stop_ev, ts=5500000)
+                    elif cmd == "seek":
+                        # Respond to seek by sending the post-1h event + __stop__!
+                        e3 = rd.amf0_encode_many("playEvent", {"id": 30.0, "time": 4200000.0}, "streamAdded", [{"streamName": "/cameraVoip_0_23"}])
+                        stop_ev = rd.amf0_encode_many("playEvent", "__stop__")
+                        _srv_send_chunked(conn, 5, 18, msid, e3, ts=4200000)
+                        _srv_send_chunked(conn, 5, 18, msid, stop_ev, ts=5500000)
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=run_server, daemon=True)
+        t.start()
+        ready.wait(5)
+        port = port_holder[0]
+
+        # Shorten read idle timeout for fast test execution
+        cli = rd.RTMPClient("127.0.0.1", port, use_tls=False, timeout=2.0)
+        orig_read = cli.read_message
+
+        def fast_read(idle_timeout=None):
+            return orig_read(idle_timeout=0.3)
+
+        cli.read_message = fast_read  # type: ignore[method-assign]
+        try:
+            cli.connect_socket()
+            cli.handshake()
+            cli.connect_app("flvplayeras3app/test", "rtmp://127.0.0.1/flvplayeras3app/test")
+            events, _pref, cli = rd._download_data_stream_events(
+                cli, [("mainstream", "")], log_fn=lambda _m: None
+            )
+            media, _pods, _contents = rd.extract_session_entities(events)
+            stems = [m.stem for m in media]
+            self.assertIn("cameraVoip_0_3", stems)
+            self.assertIn("cameraVoip_0_23", stems)
+        finally:
+            cli.close()
+            t.join(timeout=3)
+
+
 if __name__ == "__main__":
     unittest.main()

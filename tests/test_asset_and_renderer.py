@@ -161,5 +161,50 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
             self.assertEqual(concat_txt.count("file '"), 6)
 
 
+
+    def test_render_pdf_with_whiteboard_strokes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = os.path.join(td, "white.pdf")
+            with Image.new("RGB", (792, 612), (255, 255, 255)) as p1:
+                p1.save(pdf_path, "PDF")
+
+            fetched = FetchedAssets(pdf_paths={"5": pdf_path})
+            green_line = {
+                "type": "pencil",
+                "x": 100.0,
+                "y": 300.0,
+                "width": 592.0,
+                "height": 10.0,
+                "strokeCol": 65280.0,  # #00FF00
+                "strokeWeight": 12.0,
+                "alpha": 1.0,
+                "depth": 0.0,
+                "pts": [{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5}],
+            }
+            segs = [
+                SlideSegment(start_ms=0, end_ms=5000, ct_id="5", page_index=0),
+                SlideSegment(
+                    start_ms=5000,
+                    end_ms=10000,
+                    ct_id="5",
+                    page_index=0,
+                    wb_shapes=[green_line],
+                    wb_native_size=(792.0, 612.0),
+                ),
+            ]
+            concat = render_slide_timeline(segs, fetched, td, width=640, height=360)
+            self.assertIsNotNone(concat)
+            self.assertNotEqual(segs[0].image_path, segs[1].image_path)
+
+            # Center pixel of seg[0] should be white; center pixel of seg[1] should be bright green!
+            with Image.open(segs[0].image_path) as im0, Image.open(segs[1].image_path) as im1:
+                r0, g0, b0 = im0.getpixel((320, 180))
+                r1, g1, b1 = im1.getpixel((320, 180))
+                self.assertGreater(r0, 240)
+                self.assertLess(r1, 30)
+                self.assertGreater(g1, 220)
+                self.assertLess(b1, 30)
+
+
 if __name__ == "__main__":
     unittest.main()

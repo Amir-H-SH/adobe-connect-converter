@@ -173,5 +173,78 @@ class TestTimeline(unittest.TestCase):
             self.assertEqual(tl.slide_segments[1].page_index, 1)
 
 
+
+    def test_multi_ftcontent_pause_resume_compaction_and_whiteboard(self) -> None:
+        """Replicates a paused/resumed session with multiple ftcontent* files and whiteboard strokes."""
+        with tempfile.TemporaryDirectory() as td:
+            # 2 audio clips in 2 separate recording epochs with a 60s pause gap between them
+            for stem in ("cameraVoip_0_3", "cameraVoip_0_7"):
+                with open(os.path.join(td, f"{stem}.flv"), "wb") as f:
+                    f.write(b"FLV" + b"\x00" * 2048)
+
+            # Epoch 1: 0s -> 10s (page 44)
+            ft1 = os.path.join(td, "ftcontent1.json")
+            with open(ft1, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time_ms": 0, "values": ["onMetaData", {"duration": 10.0}]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 1.0, "time": 28.0}, "__registerSo__", [{"soEventName": "setContentSo", "soName": "presenters/all/20_Content"}]]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 2.0, "time": 30.0}, "setContentSo", [{"name": "ctID", "newValue": 5.0}]]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 3.0, "time": 96.0}, "setPdfContentSo", [{"name": "memento", "newValue": "|rotn-0|tPgNum-44|bPgNum-44|tPgPct-0|bPgPct-1"}]]},
+                        {"time_ms": 10000, "values": ["playEvent", "__stop__"]},
+                    ],
+                    f,
+                )
+
+            # 60s Pause gap -> Epoch 2: 70s -> 100s (page 45 + green stroke at 80s + erase at 90s)
+            ft5 = os.path.join(td, "ftcontent5.json")
+            with open(ft5, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time_ms": 0, "values": ["onMetaData", {"duration": 30.0}]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 44.0, "time": 70000.0}, "__registerSo__", [{"soEventName": "setContentSo", "soName": "presenters/all/20_Content"}]]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 45.0, "time": 70005.0}, "setContentSo", [{"name": "ctID", "newValue": 5.0}]]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 46.0, "time": 70010.0}, "setPdfContentSo", [{"name": "memento", "newValue": "|rotn-0|tPgNum-45|bPgNum-45|tPgPct-0|bPgPct-1"}]]},
+                        {"time_ms": 0, "values": ["playEvent", {"id": 47.0, "time": 70015.0}, "setWBSo", [{"name": "nativeWidth", "newValue": 792.0}, {"name": "nativeHeight", "newValue": 612.0}]]},
+                        {"time_ms": 10000, "values": ["playEvent", {"id": 48.0, "time": 80000.0}, "set_WB_So_45", [{"code": "change", "name": "1", "newValue": {"type": "pencil", "x": 100.0, "y": 100.0, "width": 200.0, "height": 50.0, "strokeCol": 65280.0, "strokeWeight": 4.0, "alpha": 1.0, "depth": 0.0, "pts": [{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5}]}}]]},
+                        {"time_ms": 20000, "values": ["playEvent", {"id": 49.0, "time": 90000.0}, "set_WB_So_45", [{"code": "delete", "name": "1", "newValue": None}]]},
+                        {"time_ms": 30000, "values": ["playEvent", "__stop__"]},
+                    ],
+                    f,
+                )
+
+            with open(os.path.join(td, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "media_streams": [
+                            {"stem": "cameraVoip_0_3", "stream_type": "cameraVoip", "start_ms": 0, "end_ms": 10000},
+                            {"stem": "cameraVoip_0_7", "stream_type": "cameraVoip", "start_ms": 70000, "end_ms": 100000},
+                        ],
+                        "pod_streams": [
+                            {"file_name": "FtContent1", "pod_type": "FtContent", "events_path": ft1},
+                            {"file_name": "FtContent5", "pod_type": "FtContent", "events_path": ft5},
+                        ],
+                        "contents": {"5": {"ct_id": "5", "name": "ultrasound.pdf", "content_type": "pdf2swf"}},
+                    },
+                    f,
+                )
+
+            tl = build_session_timeline(td, probe_fn=lambda p: (True, False, 10.0 if "0_3" in p else 30.0))
+            # 60s pause gap must be removed: 10s + 30s = 40s!
+            self.assertEqual(tl.total_duration_ms, 40000)
+            self.assertEqual(tl.audio_clips[0].start_ms, 0)
+            self.assertEqual(tl.audio_clips[1].start_ms, 10000)
+
+            # 4 slide segments: [0..10s p44], [10..20s p45 clean], [20..30s p45 +1 stroke], [30..40s p45 erased]
+            self.assertEqual(len(tl.slide_segments), 4)
+            self.assertEqual([(s.start_ms, s.end_ms, s.page_index, len(s.wb_shapes)) for s in tl.slide_segments], [
+                (0, 10000, 44, 0),
+                (10000, 20000, 45, 0),
+                (20000, 30000, 45, 1),
+                (30000, 40000, 45, 0),
+            ])
+            self.assertEqual(tl.slide_segments[2].wb_native_size, (792.0, 612.0))
+
+
 if __name__ == "__main__":
     unittest.main()
