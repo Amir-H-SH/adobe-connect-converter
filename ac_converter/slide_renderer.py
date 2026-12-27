@@ -158,9 +158,8 @@ def render_presenter_slide(
 
 
 def _escape_concat_path(path: str) -> str:
-    """Escape a file path for FFmpeg concat demuxer single-quoted strings."""
-    return path.replace("\\", "/").replace("'", "'\\''")
-
+    """Escape an absolute file path for FFmpeg concat demuxer single-quoted strings."""
+    return os.path.abspath(path).replace("\\", "/").replace("'", "'\\''")
 
 def write_ffmpeg_concat_file(segments: list[SlideSegment], concat_path: str) -> str:
     """
