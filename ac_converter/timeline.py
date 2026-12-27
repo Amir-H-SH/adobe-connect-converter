@@ -1,0 +1,452 @@
+"""Unified timeline builder for Adobe Connect sessions (RTMPS JSON and local ZIP XML)."""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+from typing import Any, Callable
+
+from .models import ContentAsset, SessionTimeline, SlideSegment, TimelineClip
+
+MEMENTO_KV_RE = re.compile(r"\|([A-Za-z0-9_]+)-([^|]*)")
+SO_CTID_RE = re.compile(r"/(\d+)_")
+
+
+def parse_pdf_memento(memento: str) -> tuple[int, int]:
+    """
+    Parse Adobe Connect PDF viewer memento strings such as:
+      "|rotn-0|tPgNum-50|bPgNum-52|tPgPct-1.9055...|zmR-1|..."
+
+    Returns:
+        (page_index_0based, rotation_degrees)
+    """
+    kv = dict(MEMENTO_KV_RE.findall(memento or ""))
+    page_idx = 0
+    if "tPgNum" in kv:
+        try:
+            page_idx = max(0, int(float(kv["tPgNum"])))
+        except ValueError:
+            page_idx = 0
+
+    rotation = 0
+    if "rotn" in kv:
+        try:
+            rotation = int(float(kv["rotn"])) % 360
+        except ValueError:
+            rotation = 0
+
+    return page_idx, rotation
+
+
+def _extract_ppt_change(changes: list[dict[str, Any]]) -> tuple[int | None, str | None]:
+    """Extract (0-based slide_index, optional slide_title) from a setPptLoaderSo change list."""
+    slide_idx: int | None = None
+    anim_slide_idx: int | None = None
+    title: str | None = None
+
+    for ch in changes:
+        if not isinstance(ch, dict):
+            continue
+        name = ch.get("name")
+        new_val = ch.get("newValue")
+        if name in ("slideIndex", "anyChangeSlideIndex") and isinstance(new_val, (int, float)):
+            slide_idx = max(0, int(new_val))
+        elif name == "animationState" and isinstance(new_val, str) and "_" in new_val:
+            head = new_val.split("_", 1)[0]
+            if head.isdigit():
+                anim_slide_idx = int(head)
+        elif name == "slideTitle" and isinstance(new_val, str):
+            title = new_val.strip()
+
+    if slide_idx is None and anim_slide_idx is not None:
+        # Only fall back to animationState when no explicit slideIndex was sent in this batch
+        has_only_volume = all(
+            isinstance(ch, dict) and ch.get("name") in ("volume", "changedBy", "isPlaying")
+            for ch in changes
+        )
+        if not has_only_volume:
+            slide_idx = anim_slide_idx
+
+    return slide_idx, title
+
+
+def parse_pod_slide_events(
+    pod_events: list[dict[str, Any]],
+    contents: dict[str, ContentAsset] | None = None,
+    total_duration_ms: int = 0,
+) -> tuple[list[SlideSegment], int]:
+    """
+    Reconstruct the chronological slide timeline from a pod stream (e.g. ftcontent1.json).
+
+    Returns:
+        (segments, max_observed_ms)
+    """
+    contents = contents or {}
+    meta_duration_ms = 0
+    max_event_ms = 0
+
+    active_ct_id = ""
+    page_by_ct: dict[str, int] = {}
+    rot_by_ct: dict[str, int] = {}
+    title_by_ct: dict[str, str] = {}
+    so_ct_map: dict[str, str] = {}
+
+    # Raw state transitions: list of (time_ms, ct_id, page_index, rotation, title)
+    transitions: list[tuple[int, str, int, int, str]] = []
+
+    def _record_state(ts_ms: int) -> None:
+        if active_ct_id:
+            pg = page_by_ct.get(active_ct_id, 0)
+            rot = rot_by_ct.get(active_ct_id, 0)
+            title = title_by_ct.get(active_ct_id, "")
+            if not title and active_ct_id in contents:
+                title = contents[active_ct_id].name
+            state = (ts_ms, active_ct_id, pg, rot, title)
+        else:
+            state = (ts_ms, "", 0, 0, "")
+
+        # Coalesce multiple updates that occur at the exact same timestamp
+        if transitions and transitions[-1][0] == ts_ms:
+            transitions[-1] = state
+        else:
+            transitions.append(state)
+
+    sorted_events = sorted(pod_events, key=lambda e: int(e.get("time_ms", 0)))
+
+    for ev in sorted_events:
+        ts_ms = max(0, int(ev.get("time_ms", 0)))
+        if ts_ms > max_event_ms:
+            max_event_ms = ts_ms
+
+        vals = ev.get("values")
+        if not isinstance(vals, list) or not vals:
+            continue
+
+        head = vals[0]
+        if head == "onMetaData" and len(vals) > 1 and isinstance(vals[1], dict):
+            dur = vals[1].get("duration")
+            if isinstance(dur, (int, float)) and dur > 0:
+                meta_duration_ms = max(meta_duration_ms, int(round(float(dur) * 1000.0)))
+            continue
+
+        if head != "playEvent" or len(vals) < 4:
+            continue
+
+        event_kind = vals[2]
+        payload = vals[3]
+
+        if event_kind == "__registerSo__" and isinstance(payload, list):
+            for entry in payload:
+                if not isinstance(entry, dict):
+                    continue
+                so_ev = str(entry.get("soEventName", ""))
+                so_name = str(entry.get("soName", ""))
+                m = SO_CTID_RE.search(so_name)
+                if so_ev and m:
+                    so_ct_map[so_ev] = m.group(1)
+            continue
+
+        if event_kind == "setContentSo" and isinstance(payload, list):
+            ct_changed = False
+            for ch in payload:
+                if not isinstance(ch, dict) or ch.get("name") != "ctID":
+                    continue
+                new_val = ch.get("newValue")
+                if new_val is None:
+                    new_ct = ""
+                else:
+                    try:
+                        ct_num = int(float(new_val))
+                        new_ct = str(ct_num) if ct_num > 0 else ""
+                    except (TypeError, ValueError):
+                        new_ct = ""
+                active_ct_id = new_ct
+                ct_changed = True
+            if ct_changed:
+                _record_state(ts_ms)
+            continue
+
+        if event_kind == "setPdfContentSo" and isinstance(payload, list):
+            target_ct = active_ct_id or so_ct_map.get("setPdfContentSo", "")
+            for ch in payload:
+                if not isinstance(ch, dict) or ch.get("name") != "memento":
+                    continue
+                memento = ch.get("newValue")
+                if isinstance(memento, str) and memento.strip():
+                    pg, rot = parse_pdf_memento(memento)
+                    if target_ct:
+                        page_by_ct[target_ct] = pg
+                        rot_by_ct[target_ct] = rot
+                        if active_ct_id == target_ct:
+                            _record_state(ts_ms)
+            continue
+
+        if event_kind == "setPptLoaderSo" and isinstance(payload, list):
+            target_ct = active_ct_id or so_ct_map.get("setPptLoaderSo", "")
+            slide_idx, title = _extract_ppt_change(payload)
+            if target_ct and title:
+                title_by_ct[target_ct] = title
+            if target_ct and slide_idx is not None:
+                page_by_ct[target_ct] = slide_idx
+                if active_ct_id == target_ct:
+                    _record_state(ts_ms)
+            continue
+
+    effective_end_ms = max(total_duration_ms, meta_duration_ms, max_event_ms)
+    if not transitions:
+        return [], effective_end_ms
+
+    # Merge consecutive identical visual states (e.g. repeated slideIndex=0 or scroll-only memento)
+    deduped: list[tuple[int, str, int, int, str]] = []
+    for item in transitions:
+        if deduped and deduped[-1][1:4] == item[1:4]:
+            # Keep earlier start_ms, update title if previously empty
+            if not deduped[-1][4] and item[4]:
+                prev = deduped[-1]
+                deduped[-1] = (prev[0], prev[1], prev[2], prev[3], item[4])
+            continue
+        deduped.append(item)
+
+    # Ensure timeline starts at t=0 (prepend blank if first slide appears later)
+    if deduped[0][0] > 0:
+        deduped.insert(0, (0, "", 0, 0, ""))
+
+    segments: list[SlideSegment] = []
+    for idx, (t_start, ct_id, pg, rot, title) in enumerate(deduped):
+        t_end = deduped[idx + 1][0] if idx + 1 < len(deduped) else effective_end_ms
+        if t_end <= t_start:
+            continue
+        segments.append(
+            SlideSegment(
+                start_ms=t_start,
+                end_ms=t_end,
+                ct_id=ct_id,
+                page_index=pg,
+                rotation=rot,
+                title=title,
+            )
+        )
+
+    return segments, effective_end_ms
+
+
+def _parse_legacy_mainstream_xml(
+    xml_path: str, file_stems: list[str]
+) -> tuple[dict[str, tuple[int, int | None]], int]:
+    """Parse Adobe Connect mainstream.xml (used by local ZIP archives)."""
+    with open(xml_path, "r", encoding="utf-8", errors="ignore") as f:
+        xml_content = f.read()
+
+    messages = re.findall(
+        r'<Message\b[^>]*\btime="(\d+)"[^>]*>(.*?)</Message>',
+        xml_content,
+        re.DOTALL,
+    )
+    max_xml_ms = max((int(t) for t, _ in messages), default=0)
+
+    stream_info: dict[str, tuple[int, int | None]] = {}
+    for stem in file_stems:
+        start_ms: int | None = None
+        end_ms: int | None = None
+        first_seen_ms: int | None = None
+        pattern = re.compile(rf"\b{re.escape(stem)}\b")
+
+        for time_str, body in messages:
+            if pattern.search(body):
+                t_ms = int(time_str)
+                if first_seen_ms is None:
+                    first_seen_ms = t_ms
+                if "streamAdded" in body and start_ms is None:
+                    start_ms = t_ms
+                elif "streamRemoved" in body:
+                    end_ms = t_ms
+
+        if start_ms is None:
+            start_ms = first_seen_ms if first_seen_ms is not None else 0
+        stream_info[stem] = (start_ms, end_ms)
+
+    return stream_info, max_xml_ms
+
+
+def build_session_timeline(
+    work_dir: str,
+    probe_fn: Callable[[str], tuple[bool, bool, float]] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> SessionTimeline:
+    """
+    Build a unified SessionTimeline from either:
+      - an RTMPS v2 work directory (`manifest.json`, `mainstream.json`, `ftcontent*.json`, `*.flv`)
+      - a local extracted ZIP directory (`mainstream.xml`, `*.flv`)
+
+    Args:
+        work_dir: Directory containing downloaded/extracted meeting files.
+        probe_fn: Optional media prober `(filepath) -> (has_audio, has_video, duration_sec)`.
+                  If omitted, all FLV files >= 1 KB are included using XML/manifest timestamps.
+    """
+    manifest_path = os.path.join(work_dir, "manifest.json")
+    mainstream_json_path = os.path.join(work_dir, "mainstream.json")
+    mainstream_xml_path = os.path.join(work_dir, "mainstream.xml")
+
+    contents: dict[str, ContentAsset] = {}
+    manifest_media: dict[str, dict[str, Any]] = {}
+    pod_event_files: list[str] = []
+    max_ms = 0
+
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as mf:
+            manifest = json.load(mf)
+        for cid, cdata in (manifest.get("contents") or {}).items():
+            contents[str(cid)] = ContentAsset.from_dict(cdata)
+        for m in manifest.get("media_streams") or []:
+            stem = str(m.get("stem", ""))
+            if stem:
+                manifest_media[stem] = m
+        for p in manifest.get("pod_streams") or []:
+            ep = p.get("events_path", "")
+            if ep and os.path.exists(ep):
+                pod_event_files.append(ep)
+            elif p.get("file_name"):
+                cand = os.path.join(work_dir, f"{str(p['file_name']).lower()}.json")
+                if os.path.exists(cand):
+                    pod_event_files.append(cand)
+
+    if not pod_event_files:
+        pod_event_files = sorted(glob.glob(os.path.join(work_dir, "ftcontent*.json")))
+
+    if os.path.exists(mainstream_json_path):
+        with open(mainstream_json_path, "r", encoding="utf-8") as jf:
+            ms_events = json.load(jf)
+        for ev in ms_events:
+            t_ms = int(ev.get("time_ms", 0))
+            if t_ms > max_ms:
+                max_ms = t_ms
+            vals = ev.get("values")
+            if isinstance(vals, list) and len(vals) > 1 and vals[0] == "onMetaData" and isinstance(vals[1], dict):
+                dur = vals[1].get("duration")
+                if isinstance(dur, (int, float)) and dur > 0:
+                    max_ms = max(max_ms, int(round(float(dur) * 1000.0)))
+
+    raw_audios = sorted(glob.glob(os.path.join(work_dir, "cameraVoip*.flv")))
+    raw_videos = sorted(glob.glob(os.path.join(work_dir, "screenshare*.flv")))
+    all_stems = [os.path.splitext(os.path.basename(f))[0] for f in (raw_audios + raw_videos)]
+
+    xml_times: dict[str, tuple[int, int | None]] = {}
+    if os.path.exists(mainstream_xml_path) and not manifest_media:
+        xml_times, max_xml_ms = _parse_legacy_mainstream_xml(mainstream_xml_path, all_stems)
+        max_ms = max(max_ms, max_xml_ms)
+
+    def _lookup_times(stem: str) -> tuple[int, int | None]:
+        if stem in manifest_media:
+            m = manifest_media[stem]
+            s = int(m.get("start_ms", 0) or 0)
+            e_raw = m.get("end_ms")
+            e = int(e_raw) if e_raw is not None else None
+            return s, e
+        return xml_times.get(stem, (0, None))
+
+    audio_clips: list[TimelineClip] = []
+    for af in raw_audios:
+        if os.path.getsize(af) < 1024:
+            continue
+        stem = os.path.splitext(os.path.basename(af))[0]
+        dur = 0.0
+        if probe_fn:
+            has_aud, _, dur = probe_fn(af)
+            if not has_aud:
+                if log_fn:
+                    log_fn(f"[-] Skipped silent/invalid audio file: {os.path.basename(af)}")
+                continue
+        s_ms, e_ms = _lookup_times(stem)
+        clip_end = e_ms if e_ms is not None else (s_ms + int(round(dur * 1000.0)) if dur > 0 else None)
+        if clip_end is not None:
+            max_ms = max(max_ms, clip_end)
+        if dur > 0:
+            max_ms = max(max_ms, s_ms + int(round(dur * 1000.0)))
+        audio_clips.append(
+            TimelineClip(
+                stem=stem,
+                filepath=af,
+                stream_type="cameraVoip",
+                start_ms=s_ms,
+                end_ms=clip_end,
+                duration_s=dur,
+            )
+        )
+
+    video_clips: list[TimelineClip] = []
+    for vf in raw_videos:
+        if os.path.getsize(vf) < 1024:
+            continue
+        stem = os.path.splitext(os.path.basename(vf))[0]
+        dur = 0.0
+        if probe_fn:
+            _, has_vid, dur = probe_fn(vf)
+            if not has_vid:
+                if log_fn:
+                    log_fn(f"[-] Skipped corrupted video file: {os.path.basename(vf)}")
+                continue
+        s_ms, e_ms = _lookup_times(stem)
+        clip_end = e_ms if e_ms is not None else (s_ms + int(round(dur * 1000.0)) if dur > 0 else None)
+        if clip_end is not None:
+            max_ms = max(max_ms, clip_end)
+        if dur > 0:
+            max_ms = max(max_ms, s_ms + int(round(dur * 1000.0)))
+        video_clips.append(
+            TimelineClip(
+                stem=stem,
+                filepath=vf,
+                stream_type="screenshare",
+                start_ms=s_ms,
+                end_ms=clip_end,
+                duration_s=dur,
+            )
+        )
+
+    # Pick the richest FtContent pod stream for slide reconstruction
+    best_slides: list[SlideSegment] = []
+    for pod_file in pod_event_files:
+        if "ftcontent" not in os.path.basename(pod_file).lower():
+            continue
+        with open(pod_file, "r", encoding="utf-8") as pf:
+            pod_events = json.load(pf)
+        segs, pod_max_ms = parse_pod_slide_events(pod_events, contents=contents, total_duration_ms=max_ms)
+        max_ms = max(max_ms, pod_max_ms)
+        if len(segs) > len(best_slides):
+            best_slides = segs
+
+    # Extend the final slide segment if media duration exceeds pod duration
+    if best_slides and max_ms > best_slides[-1].end_ms:
+        best_slides[-1].end_ms = max_ms
+
+    # Keep recording origin at t=0 whenever slides exist so audio and slides stay locked to the same clock.
+    # For pure legacy audio/screenshare ZIPs without slides, shift by earliest media start as in v1.
+    has_real_slides = any(seg.ct_id for seg in best_slides)
+    if has_real_slides:
+        base_start_ms = 0
+    else:
+        all_starts = [c.start_ms for c in audio_clips] + [c.start_ms for c in video_clips]
+        base_start_ms = min(all_starts) if all_starts else 0
+        if base_start_ms > 0:
+            for c in audio_clips:
+                c.start_ms = max(0, c.start_ms - base_start_ms)
+                if c.end_ms is not None:
+                    c.end_ms = max(c.start_ms, c.end_ms - base_start_ms)
+            for c in video_clips:
+                c.start_ms = max(0, c.start_ms - base_start_ms)
+                if c.end_ms is not None:
+                    c.end_ms = max(c.start_ms, c.end_ms - base_start_ms)
+            max_ms = max(0, max_ms - base_start_ms)
+
+    audio_clips.sort(key=lambda c: c.start_ms)
+    video_clips.sort(key=lambda c: c.start_ms)
+
+    return SessionTimeline(
+        total_duration_ms=max_ms,
+        base_start_ms=base_start_ms,
+        audio_clips=audio_clips,
+        video_clips=video_clips,
+        slide_segments=best_slides if has_real_slides else [],
+        contents=contents,
+    )
