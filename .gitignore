@@ -19,6 +19,7 @@ dist/
 downloads/
 debug_session/
 debug_v2/
+debug_class*/
 ac_work_*/
 ac_rtmp_*/
 *.mp4
