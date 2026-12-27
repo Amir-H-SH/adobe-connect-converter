@@ -15,12 +15,28 @@ from ac_converter.timeline import (
 
 class TestTimeline(unittest.TestCase):
     def test_parse_pdf_memento(self) -> None:
-        m = "|rotn-0|tPgNum-50|bPgNum-52|tPgPct-1.905529|bPgPct-1.939098|zmR-1"
-        self.assertEqual(parse_pdf_memento(m), (50, 0))
-
-        m_rot = "|rotn-90|tPgNum-2|bPgNum-3|zmR-1.25"
-        self.assertEqual(parse_pdf_memento(m_rot), (2, 90))
-
+        # Normal page-by-page view (page 1 full + 8.5% of page 2) -> page 1
+        self.assertEqual(
+            parse_pdf_memento("|rotn-0|tPgNum-1|bPgNum-2|tPgPct-0|bPgPct-0.0849|zmR-1"),
+            (1, 0),
+        )
+        # Scrolled down to page 12 (91.4% past page 11, 99.9% of page 12 visible) -> page 12
+        self.assertEqual(
+            parse_pdf_memento("|rotn-0|tPgNum-11|bPgNum-12|tPgPct-0.9144|bPgPct-0.9993|zmR-1"),
+            (12, 0),
+        )
+        # Scrolled to page 3 (2.3% of page 2 at top, 100% of page 3, 4.5% of page 4) -> page 3
+        self.assertEqual(
+            parse_pdf_memento("|rotn-0|tPgNum-2|bPgNum-4|tPgPct-0.9771|bPgPct-0.0450|zmR-1"),
+            (3, 0),
+        )
+        # Clamped overflow tPgPct > 1 stays within [tPgNum, bPgNum]
+        self.assertEqual(
+            parse_pdf_memento("|rotn-0|tPgNum-50|bPgNum-52|tPgPct-1.905529|bPgPct-1.939098|zmR-1"),
+            (52, 0),
+        )
+        # Rotation without percentages
+        self.assertEqual(parse_pdf_memento("|rotn-90|tPgNum-2|bPgNum-3|zmR-1.25"), (2, 90))
         self.assertEqual(parse_pdf_memento(""), (0, 0))
 
     def test_parse_pod_slide_events_real_ac11_sequence(self) -> None:

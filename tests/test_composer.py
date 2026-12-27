@@ -86,6 +86,9 @@ class TestComposer(unittest.TestCase):
             self.assertIn("enable='between(t,20.00,45.00)'[bg1]", fc)
             self.assertIn("[bg1]", cmd)
             self.assertIn("+faststart", cmd)
+            self.assertIn("trim=duration=120.00[slides_v]", fc)
+            self.assertIn("-t", cmd)
+            self.assertIn("120.00", cmd)
 
     def test_build_mp3_audio_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:

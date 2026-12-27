@@ -177,7 +177,7 @@ def build_ffmpeg_command(
                 f"[{slide_in_idx}:v]fps={fps},"
                 f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,"
-                f"setpts=PTS-STARTPTS[slides_v]"
+                f"setpts=PTS-STARTPTS,trim=duration={max_end_sec:.2f}[slides_v]"
             )
             filter_chains.append(
                 "[bg_black][slides_v]overlay=eof_action=repeat:shortest=0[bg0]"
@@ -288,6 +288,8 @@ def build_ffmpeg_command(
             "22050",
             "-b:a",
             "64k",
+            "-t",
+            f"{max_end_sec:.2f}",
             "-shortest",
             output_filepath,
         ]

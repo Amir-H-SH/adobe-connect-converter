@@ -17,26 +17,44 @@ SO_CTID_RE = re.compile(r"/(\d+)_")
 def parse_pdf_memento(memento: str) -> tuple[int, int]:
     """
     Parse Adobe Connect PDF viewer memento strings such as:
-      "|rotn-0|tPgNum-50|bPgNum-52|tPgPct-1.9055...|zmR-1|..."
+      "|rotn-0|tPgNum-2|bPgNum-4|tPgPct-0.9771|bPgPct-0.0450|zmR-1|..."
+
+    Uses the visible viewport midpoint across (tPgNum + tPgPct) and (bPgNum + bPgPct)
+    so scrolled PDF views pick the page actually dominating the screen rather than
+    a tiny sliver of the previous page at the top edge.
 
     Returns:
         (page_index_0based, rotation_degrees)
     """
     kv = dict(MEMENTO_KV_RE.findall(memento or ""))
-    page_idx = 0
-    if "tPgNum" in kv:
-        try:
-            page_idx = max(0, int(float(kv["tPgNum"])))
-        except ValueError:
-            page_idx = 0
 
-    rotation = 0
-    if "rotn" in kv:
+    def _safe_float(key: str, default: float) -> float:
+        raw = kv.get(key)
+        if raw is None:
+            return default
         try:
-            rotation = int(float(kv["rotn"])) % 360
+            val = float(raw)
+            if val != val:  # NaN guard
+                return default
+            return val
         except ValueError:
-            rotation = 0
+            return default
 
+    t_pg = max(0, int(_safe_float("tPgNum", 0.0)))
+    if "bPgNum" in kv:
+        b_pg = max(t_pg, int(_safe_float("bPgNum", float(t_pg))))
+    else:
+        b_pg = t_pg
+
+    if b_pg > t_pg and ("tPgPct" in kv or "bPgPct" in kv):
+        t_pct = max(0.0, min(1.0, _safe_float("tPgPct", 0.0)))
+        b_pct = max(0.0, min(1.0, _safe_float("bPgPct", 0.0)))
+        mid = ((t_pg + t_pct) + (b_pg + b_pct)) / 2.0
+        page_idx = max(t_pg, min(b_pg, int(mid)))
+    else:
+        page_idx = t_pg
+
+    rotation = int(_safe_float("rotn", 0.0)) % 360
     return page_idx, rotation
 
 

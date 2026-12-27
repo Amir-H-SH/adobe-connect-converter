@@ -161,6 +161,7 @@ def _escape_concat_path(path: str) -> str:
     """Escape an absolute file path for FFmpeg concat demuxer single-quoted strings."""
     return os.path.abspath(path).replace("\\", "/").replace("'", "'\\''")
 
+
 def write_ffmpeg_concat_file(segments: list[SlideSegment], concat_path: str) -> str:
     """
     Write an FFmpeg `concat` demuxer manifest for the rendered slide segments.
@@ -176,8 +177,10 @@ def write_ffmpeg_concat_file(segments: list[SlideSegment], concat_path: str) -> 
         lines.append(f"file '{_escape_concat_path(seg.image_path)}'")
         lines.append(f"duration {dur_sec:.3f}")
 
-    # Repeat final frame per FFmpeg concat demuxer specification
+    # Repeat final frame per FFmpeg concat demuxer specification with an explicit
+    # minimal duration so FFmpeg does not inherit the previous segment's duration.
     lines.append(f"file '{_escape_concat_path(valid_segments[-1].image_path)}'")
+    lines.append("duration 0.040")
 
     with open(concat_path, "w", encoding="utf-8") as cf:
         cf.write("\n".join(lines) + "\n")
