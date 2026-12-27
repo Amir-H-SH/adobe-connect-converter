@@ -225,7 +225,7 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
         out = draw_whiteboard_overlay(base, [diag], (0, 0, 400, 300), (400.0, 300.0), supersample=2)
         try:
             # Anti-aliased diagonal must contain intermediate gray edge pixels (neither 0 nor 255)
-            grays = {px[0] for px in out.getdata() if 20 < px[0] < 235}
+            grays = {val for val in out.getchannel("R").tobytes() if 20 < val < 235}
             self.assertGreater(len(grays), 0)
         finally:
             base.close()
