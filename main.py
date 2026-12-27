@@ -13,14 +13,13 @@ def main(argv: list[str] | None = None) -> int:
         from ac_converter.cli import run_cli
         return run_cli(args)
 
-    # Attempt to launch desktop GUI (implemented in Phase 5); fallback to CLI if args provided
-    try:
+    if "--gui" in args or not args:
         from ac_converter.ui.app import launch_gui
         launch_gui()
         return 0
-    except ImportError:
-        from ac_converter.cli import run_cli
-        return run_cli(args)
+
+    from ac_converter.cli import run_cli
+    return run_cli(args)
 
 
 if __name__ == "__main__":

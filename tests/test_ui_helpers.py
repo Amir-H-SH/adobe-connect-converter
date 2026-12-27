@@ -1,0 +1,76 @@
+"""Headless unit tests for GUI helper functions, main.py routing, and PyInstaller build command."""
+
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import main as app_main
+from ac_converter.ui.app import classify_target, load_batch_file, parse_dropped_paths
+from scripts.build_exe import build_pyinstaller_command
+
+
+class TestUIAndPackaging(unittest.TestCase):
+    def test_parse_dropped_paths_handles_braces_and_spaces(self) -> None:
+        raw = r"{/home/user/My Classes/lecture 01.zip} /home/user/simple.zip {C:\Users\Me\class 2.zip}"
+        self.assertEqual(
+            parse_dropped_paths(raw),
+            [
+                "/home/user/My Classes/lecture 01.zip",
+                "/home/user/simple.zip",
+                r"C:\Users\Me\class 2.zip",
+            ],
+        )
+        self.assertEqual(parse_dropped_paths(""), [])
+
+    def test_classify_target_url_zip_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kind_d, name_d = classify_target(td)
+            self.assertEqual(kind_d, "dir")
+            self.assertTrue(len(name_d) > 0)
+
+            zip_p = os.path.join(td, "Session 03.zip")
+            with open(zip_p, "wb") as f:
+                f.write(b"PK\x03\x04")
+            kind_z, name_z = classify_target(zip_p)
+            self.assertEqual(kind_z, "zip")
+            self.assertEqual(name_z, "Session 03")
+
+        kind_u, name_u = classify_target("https://online3.tabrizu.ac.ir/pa1a2ieus15k/?page=m&session=abc")
+        self.assertEqual(kind_u, "url")
+        self.assertEqual(name_u, "pa1a2ieus15k")
+
+    def test_load_batch_file_ignores_comments_and_blanks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bf = os.path.join(td, "urls.txt")
+            with open(bf, "w", encoding="utf-8") as f:
+                f.write("# comment\n\nhttps://a.edu/p1/?session=1\n  \n./local.zip\n")
+            self.assertEqual(load_batch_file(bf), ["https://a.edu/p1/?session=1", "./local.zip"])
+
+    def test_main_entry_routing(self) -> None:
+        with patch("ac_converter.ui.app.launch_gui") as mock_gui, patch(
+            "ac_converter.cli.run_cli", return_value=0
+        ) as mock_cli:
+            self.assertEqual(app_main.main([]), 0)
+            mock_gui.assert_called_once()
+            mock_cli.assert_not_called()
+
+            self.assertEqual(app_main.main(["--cli", "--version"]), 0)
+            mock_cli.assert_called_once_with(["--version"])
+
+            mock_cli.reset_mock()
+            self.assertEqual(app_main.main(["https://example.com/p1/"]), 0)
+            mock_cli.assert_called_once_with(["https://example.com/p1/"])
+
+    def test_build_pyinstaller_command(self) -> None:
+        cmd = build_pyinstaller_command(name="MyApp", onefile=True, console=False, ffmpeg_path="/usr/bin/ffmpeg")
+        self.assertIn("--onefile", cmd)
+        self.assertIn("--windowed", cmd)
+        self.assertIn("pypdfium2", cmd)
+        self.assertIn("sv_ttk", cmd)
+        self.assertIn("--add-binary", cmd)
+        self.assertEqual(cmd[-1], "main.py")
+
+
+if __name__ == "__main__":
+    unittest.main()
