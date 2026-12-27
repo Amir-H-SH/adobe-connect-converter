@@ -207,3 +207,30 @@ class SessionTimeline:
     video_clips: list[TimelineClip] = field(default_factory=list)
     slide_segments: list[SlideSegment] = field(default_factory=list)
     contents: dict[str, ContentAsset] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class JobConfig:
+    """User-configurable options for downloading and rendering a recording."""
+
+    output_dir: str
+    output_name: str = ""
+    output_format: str = "mp4"   # "mp4" or "mp3"
+    width: int = 1280
+    height: int = 720
+    fps: int = 6
+    download_mode: str = "auto"  # "auto", "rtmps", or "zip"
+    delete_zip: bool = True
+    export_slides: bool = True
+    overwrite: bool = False
+
+
+@dataclass(slots=True)
+class JobResult:
+    """Result summary returned by the conversion engine for a single task."""
+
+    status: str  # "ok", "skipped", "cancelled", "failed"
+    output_path: str = ""
+    exported_files: list[str] = field(default_factory=list)
+    duration_s: float = 0.0
+    message: str = ""
