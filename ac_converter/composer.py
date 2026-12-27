@@ -273,7 +273,7 @@ def build_ffmpeg_command(
             "-tune",
             "stillimage",
             "-crf",
-            "28",
+            "24",
             "-pix_fmt",
             "yuv420p",
             "-movflags",

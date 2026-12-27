@@ -5,6 +5,7 @@ import unittest
 from ac_converter.downloader_zip import classify_non_zip_response
 from ac_converter.url_parser import (
     extract_launch_params,
+    extract_page_title,
     parse_con_string,
     prepare_zip_download_request,
     sanitize_filename,
@@ -70,6 +71,18 @@ class TestURLParser(unittest.TestCase):
             "Login required",
             classify_non_zip_response(b'<html><input type="password"/>login</html>', "text/html"),
         )
+
+
+
+    def test_extract_page_title_persian_and_ignores_generic(self) -> None:
+        html_fa = "<html><head><title>کلاس اصول تصویرنگاری پزشکی_2</title></head></html>"
+        self.assertEqual(extract_page_title(html_fa), "کلاس اصول تصویرنگاری پزشکی_2")
+
+        html_brand = "<html><head><title>Signal Processing Lec 4 - Adobe Connect</title></head></html>"
+        self.assertEqual(extract_page_title(html_brand), "Signal Processing Lec 4")
+
+        html_login = "<html><head><title>Adobe Connect Central Login</title></head></html>"
+        self.assertEqual(extract_page_title(html_login), "")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import http.cookiejar
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -182,6 +183,100 @@ def parse_con_string(con_string: str, fallback_host: str) -> RTMPEndpoint:
     )
 
 
+
+_GENERIC_TITLES = {
+    "",
+    "adobe connect",
+    "adobe connect central",
+    "adobe connect central login",
+    "adobe connect meeting",
+    "adobe connect file share",
+    "not found",
+    "error",
+    "login",
+    "sign in",
+    "untitled",
+    "loading",
+    "loading...",
+}
+
+_TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_DOC_TITLE_RE = re.compile(r"""document\.title\s*=\s*(['"])(.*?)\1""")
+
+
+def extract_page_title(html_text: str) -> str:
+    """
+    Extract a clean, human-readable class/recording title from an Adobe Connect page HTML.
+    Returns an empty string if the page only contains a generic login/error title.
+    """
+    if not html_text:
+        return ""
+
+    candidates: list[str] = []
+    m_tag = _TITLE_TAG_RE.search(html_text)
+    if m_tag:
+        candidates.append(m_tag.group(1))
+    m_js = _DOC_TITLE_RE.search(html_text)
+    if m_js:
+        candidates.append(m_js.group(2))
+
+    for raw in candidates:
+        cleaned = re.sub(r"\s+", " ", html.unescape(raw)).strip()
+        # Strip trailing branding suffixes like " - Adobe Connect"
+        cleaned = re.sub(r"\s*[-|–—]\s*Adobe\s+Connect.*$", "", cleaned, flags=re.IGNORECASE).strip()
+        if cleaned and cleaned.lower() not in _GENERIC_TITLES:
+            return sanitize_filename(cleaned)
+
+    return ""
+
+
+def fetch_page_title(
+    raw_url: str,
+    session_token: str | None = None,
+    timeout: int = 10,
+) -> str:
+    """
+    Lightweight fetch of an Adobe Connect recording's browser tab title.
+    Never raises on network errors; returns "" if unavailable.
+    """
+    url = normalize_url(raw_url)
+    if not url:
+        return ""
+
+    parsed = urllib.parse.urlsplit(url)
+    if not session_token:
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+            if k.lower() == "session" and v:
+                session_token = v
+                break
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    if session_token:
+        headers["Cookie"] = f"BREEZESESSION={session_token}"
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context())
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLCertVerificationError):
+                resp = urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
+            else:
+                return ""
+        with resp:
+            chunk = resp.read(256 * 1024)
+            body = chunk.decode("utf-8", errors="ignore")
+            return extract_page_title(body)
+    except Exception:
+        return ""
+
+
 def fetch_session_metadata(
     raw_url: str,
     session_token: str | None = None,
@@ -222,6 +317,7 @@ def fetch_session_metadata(
 
     merged: dict[str, str] = {}
     final_page_url = url
+    page_title = ""
 
     for attempt_idx, target_url in enumerate([url, fallback_url]):
         if attempt_idx > 0 and merged.get("conStrings") and merged.get("appInstance"):
@@ -250,6 +346,9 @@ def fetch_session_metadata(
             raise MetadataAuthError(
                 "Session expired or login required. Re-open the recording in LMS and copy a fresh URL with ?session=..."
             )
+
+        if not page_title:
+            page_title = extract_page_title(body)
 
         for k, v in extract_launch_params(body).items():
             if v and not merged.get(k):
@@ -285,6 +384,7 @@ def fetch_session_metadata(
         sco_id=merged.get("sco_id", ""),
         account_id=merged.get("account_id", ""),
         swf_url=swf_url,
+        title=page_title,
     )
 
     if log_fn:

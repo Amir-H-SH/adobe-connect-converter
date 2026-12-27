@@ -33,6 +33,7 @@ class SessionMeta:
     sco_id: str = ""
     account_id: str = ""
     swf_url: str = ""
+    title: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -60,6 +61,7 @@ class SessionMeta:
             sco_id=str(data.get("sco_id", "")),
             account_id=str(data.get("account_id", "")),
             swf_url=str(data.get("swf_url", "")),
+            title=str(data.get("title", "")),
         )
 
 

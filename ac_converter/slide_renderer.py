@@ -215,9 +215,11 @@ def draw_whiteboard_overlay(
     shapes: list[dict[str, Any]],
     content_box: tuple[int, int, int, int],
     native_size: tuple[float, float],
+    supersample: int = 2,
 ) -> Image.Image:
     """
-    Composite Adobe Connect whiteboard shapes (`set_WB_So_*`) onto a copy of `base_rgb`.
+    Composite Adobe Connect whiteboard shapes (`set_WB_So_*`) onto a copy of `base_rgb`
+    using supersampled anti-aliasing (SSAA) for smooth, crisp handwriting and vector shapes.
 
     Coordinates in Adobe Connect whiteboard shapes are in native whiteboard units
     `(0..nat_w, 0..nat_h)` with `pts` normalized inside each shape's `(x, y, width, height)`.
@@ -234,11 +236,20 @@ def draw_whiteboard_overlay(
     scale_y = ch / nat_h
     avg_scale = (scale_x + scale_y) / 2.0
 
-    def _to_px(nx: float, ny: float) -> tuple[float, float]:
-        return (ox + nx * scale_x, oy + ny * scale_y)
+    # Render only the content region at 2x (or 3x on smaller canvases) and downsample with LANCZOS
+    # so strokes have smooth anti-aliased edges without allocating huge full-frame buffers.
+    ss = max(1, int(supersample))
+    if cw * ss > 3840 or ch * ss > 2160:
+        ss = 2 if (cw * 2 <= 3840 and ch * 2 <= 2160) else 1
 
-    overlay = Image.new("RGBA", base_rgb.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    # Coordinates local to the content_box, multiplied by `ss`
+    def _to_ss(nx: float, ny: float) -> tuple[float, float]:
+        return (nx * scale_x * ss, ny * scale_y * ss)
+
+    ov_w = max(1, cw * ss)
+    ov_h = max(1, ch * ss)
+    overlay_hi = Image.new("RGBA", (ov_w, ov_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay_hi)
 
     for sh in shapes:
         if not isinstance(sh, dict):
@@ -258,11 +269,13 @@ def draw_whiteboard_overlay(
         except (TypeError, ValueError):
             continue
 
-        line_w = max(1, int(round(raw_weight * avg_scale)))
+        line_w = max(ss, int(round(raw_weight * avg_scale * ss)))
         pts = sh.get("pts")
 
         if stype in ("pencil", "highlighter", "freehand", "polyline") or (
-            isinstance(pts, list) and len(pts) > 0 and stype not in ("line", "arrow", "rect", "rectangle", "ellipse", "oval", "circle", "text")
+            isinstance(pts, list)
+            and len(pts) > 0
+            and stype not in ("line", "arrow", "rect", "rectangle", "ellipse", "oval", "circle", "text")
         ):
             if not isinstance(pts, list) or not pts:
                 continue
@@ -272,39 +285,40 @@ def draw_whiteboard_overlay(
                     continue
                 px_n = float(p.get("x", 0.0) or 0.0)
                 py_n = float(p.get("y", 0.0) or 0.0)
-                screen_pts.append(_to_px(sx + px_n * sw, sy + py_n * sh_h))
+                pt = _to_ss(sx + px_n * sw, sy + py_n * sh_h)
+                if not screen_pts or (abs(pt[0] - screen_pts[-1][0]) >= 0.25 or abs(pt[1] - screen_pts[-1][1]) >= 0.25):
+                    screen_pts.append(pt)
             if not screen_pts:
                 continue
+            r = max(0.5 * ss, line_w / 2.0)
             if len(screen_pts) == 1:
                 cx, cy = screen_pts[0]
-                r = max(1.0, line_w / 2.0)
                 draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
             else:
                 draw.line(screen_pts, fill=stroke_rgba, width=line_w, joint="curve")
-                r = max(1.0, line_w / 2.0)
                 for cx, cy in (screen_pts[0], screen_pts[-1]):
                     draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
             continue
 
         if stype in ("line", "arrow"):
             if isinstance(pts, list) and len(pts) >= 2 and isinstance(pts[0], dict) and isinstance(pts[-1], dict):
-                p0 = _to_px(sx + float(pts[0].get("x", 0)) * sw, sy + float(pts[0].get("y", 0)) * sh_h)
-                p1 = _to_px(sx + float(pts[-1].get("x", 1)) * sw, sy + float(pts[-1].get("y", 1)) * sh_h)
+                p0 = _to_ss(sx + float(pts[0].get("x", 0)) * sw, sy + float(pts[0].get("y", 0)) * sh_h)
+                p1 = _to_ss(sx + float(pts[-1].get("x", 1)) * sw, sy + float(pts[-1].get("y", 1)) * sh_h)
             else:
-                p0 = _to_px(sx, sy)
-                p1 = _to_px(sx + sw, sy + sh_h)
+                p0 = _to_ss(sx, sy)
+                p1 = _to_ss(sx + sw, sy + sh_h)
             draw.line([p0, p1], fill=stroke_rgba, width=line_w)
             if stype == "arrow":
                 dx, dy = p1[0] - p0[0], p1[1] - p0[1]
                 ang = math.atan2(dy, dx)
-                head_len = max(8.0, line_w * 4.0)
+                head_len = max(8.0 * ss, line_w * 4.0)
                 left = (p1[0] - head_len * math.cos(ang - 0.45), p1[1] - head_len * math.sin(ang - 0.45))
                 right = (p1[0] - head_len * math.cos(ang + 0.45), p1[1] - head_len * math.sin(ang + 0.45))
                 draw.polygon([p1, left, right], fill=stroke_rgba)
             continue
 
-        x0, y0 = _to_px(sx, sy)
-        x1, y1 = _to_px(sx + sw, sy + sh_h)
+        x0, y0 = _to_ss(sx, sy)
+        x1, y1 = _to_ss(sx + sw, sy + sh_h)
         bbox = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
         fill_rgba = None
@@ -320,15 +334,17 @@ def draw_whiteboard_overlay(
             if txt:
                 draw.text((bbox[0], bbox[1]), txt, fill=stroke_rgba)
 
-    base_rgba = base_rgb.convert("RGBA")
+    if ss > 1:
+        overlay = overlay_hi.resize((cw, ch), Image.Resampling.LANCZOS)
+        overlay_hi.close()
+    else:
+        overlay = overlay_hi
+
+    out = base_rgb.copy()
     try:
-        merged = Image.alpha_composite(base_rgba, overlay)
-        try:
-            return merged.convert("RGB")
-        finally:
-            merged.close()
+        out.paste(overlay, (ox, oy), overlay)
+        return out
     finally:
-        base_rgba.close()
         overlay.close()
 
 

@@ -206,5 +206,31 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
                 self.assertLess(b1, 30)
 
 
+
+    def test_whiteboard_supersampling_antialiases_diagonal(self) -> None:
+        from ac_converter.slide_renderer import draw_whiteboard_overlay
+
+        base = Image.new("RGB", (400, 300), (255, 255, 255))
+        diag = {
+            "type": "pencil",
+            "x": 20.0,
+            "y": 20.0,
+            "width": 360.0,
+            "height": 260.0,
+            "strokeCol": 0.0,
+            "strokeWeight": 3.0,
+            "alpha": 1.0,
+            "pts": [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 1.0}],
+        }
+        out = draw_whiteboard_overlay(base, [diag], (0, 0, 400, 300), (400.0, 300.0), supersample=2)
+        try:
+            # Anti-aliased diagonal must contain intermediate gray edge pixels (neither 0 nor 255)
+            grays = {px[0] for px in out.getdata() if 20 < px[0] < 235}
+            self.assertGreater(len(grays), 0)
+        finally:
+            base.close()
+            out.close()
+
+
 if __name__ == "__main__":
     unittest.main()
