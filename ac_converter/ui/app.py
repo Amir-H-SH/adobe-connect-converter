@@ -179,6 +179,32 @@ def _check_ffmpeg_available() -> tuple[bool, str]:
     return False, ff
 
 
+def _find_window_icon() -> str | None:
+    """Locate a bundled or local .ico / .png icon inside `assets/` for the Tk window."""
+    search_roots: list[str] = []
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        search_roots.append(str(sys._MEIPASS))  # type: ignore[attr-defined]
+    search_roots.extend([
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        os.getcwd(),
+    ])
+
+    preferred = ("app.ico", "icon.ico", "logo.ico", "app.png", "icon.png", "logo.png")
+    for base in search_roots:
+        assets_dir = os.path.join(base, "assets")
+        if not os.path.isdir(assets_dir):
+            continue
+        for name in preferred:
+            cand = os.path.join(assets_dir, name)
+            if os.path.isfile(cand):
+                return cand
+        for ext in (".ico", ".png"):
+            matches = sorted(fn for fn in os.listdir(assets_dir) if fn.lower().endswith(ext))
+            if matches:
+                return os.path.join(assets_dir, matches[0])
+    return None
+
+
 def _open_folder_in_os(path: str) -> None:
     os.makedirs(path, exist_ok=True)
     if sys.platform.startswith("win"):
@@ -199,6 +225,8 @@ class AdobeConnectConverterApp:
         self.root.minsize(790, 630)
 
         self._theme = "dark"
+        self._window_icon_ref = None
+        self._apply_window_icon()
         self._queues: dict[str, list[QueueItem]] = {TAB_URL: [], TAB_LOCAL: []}
         self._active_run_tab: str | None = None
         self._active_menu: tk.Menu | None = None
@@ -231,6 +259,24 @@ class AdobeConnectConverterApp:
         self._bind_menu_dismiss_handlers()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._drain_ui_queue)
+
+    def _apply_window_icon(self) -> None:
+        """Apply application icon from assets/ across Windows and Linux."""
+        icon_path = _find_window_icon()
+        if not icon_path:
+            return
+        try:
+            if os.name == "nt" and icon_path.lower().endswith(".ico"):
+                self.root.iconbitmap(default=icon_path)
+            else:
+                from PIL import Image, ImageTk
+
+                with Image.open(icon_path) as im:
+                    photo = ImageTk.PhotoImage(im.convert("RGBA"))
+                self._window_icon_ref = photo
+                self.root.iconphoto(True, photo)
+        except Exception:
+            pass
 
     def _configure_styles(self) -> None:
         """Fine-tune ttk spacing and Treeview row height so Persian & English text breathe cleanly."""

@@ -4,6 +4,14 @@ A cross-platform Python desktop & CLI tool that downloads and converts recorded 
 
 ---
 
+## Quick Download (Windows)
+
+Download the standalone **`AdobeConnectConverter.exe`** (FFmpeg already bundled—no Python installation needed) from the [**Latest Release**](https://github.com/Amir-H-SH/adobe-connect-converter/releases/latest) page.
+
+> **Windows SmartScreen:** Since this open-source binary is unsigned, click **More info → Run anyway** on the first launch (or check `SHA256SUMS.txt`).
+
+---
+
 ## Key Features
 
 - **Pure-Python RTMPS / AMF0 Client (`port 2443`)**
@@ -41,6 +49,7 @@ adobe-connect-converter/
 │   ├── cli.py                     # Command-line interface
 │   ├── bidi_ui.py                 # Lightweight Persian/Arabic contextual shaper & BiDi helper (Linux Tk)
 │   └── ui/app.py                  # Desktop GUI (Tkinter + sv_ttk + Drag & Drop)
+├── .github/workflows/release.yml  # Automated CI tests & Windows EXE release builds
 ├── scripts/build_exe.py           # Standalone PyInstaller build script
 └── tests/                         # Unit & local-socket integration test suite
 ```
@@ -131,7 +140,7 @@ The built binary will appear in `dist/AdobeConnectConverter` (or `dist/AdobeConn
 - **ZIP-mode slide reconstruction:** Parse `ftcontent*.xml` from local `meeting.zip` archives.
 - **Chat & File Share extraction:** Export `FtChat` transcripts (`.txt` / `.srt`) and `FtFileShare` attachments.
 - **Multi-pod layout switching & post-recording edits (`indexstream`):** Support switching between multiple Share pods and server-side trimmed recordings.
-- **Persistent GUI settings & GitHub Actions release builds.**
+- **Persistent GUI settings** (`settings.json` for theme, output path, and presets).
 
 ---
 

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import main as app_main
 from ac_converter.ui.app import classify_log_tag, classify_target, load_batch_file, parse_dropped_paths
-from scripts.build_exe import build_pyinstaller_command
+from scripts.build_exe import build_pyinstaller_command, find_default_icon
 
 
 class TestUIAndPackaging(unittest.TestCase):
@@ -103,6 +103,43 @@ class TestUIAndPackaging(unittest.TestCase):
 
         # Pure English text stays completely untouched
         self.assertEqual(format_ui_text("Hello World 123", force=True), "Hello World 123")
+
+
+
+    def test_find_default_icon_and_pyinstaller_bundles_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            assets_d = os.path.join(td, "assets")
+            os.makedirs(assets_d)
+            ico_p = os.path.join(assets_d, "my_logo.ico")
+            with open(ico_p, "wb") as f:
+                f.write(b"\x00\x00\x01\x00")
+
+            found = find_default_icon(td)
+            self.assertEqual(found, ico_p)
+
+            cmd = build_pyinstaller_command(icon_path=found, assets_dir=assets_d)
+            self.assertIn("--icon", cmd)
+            self.assertIn(os.path.abspath(ico_p), cmd)
+            self.assertIn("--add-data", cmd)
+
+
+
+    def test_main_handles_none_std_streams_in_windowed_exe(self) -> None:
+        import sys as _sys
+
+        orig_out, orig_err = _sys.stdout, _sys.stderr
+        try:
+            _sys.stdout = None  # type: ignore[assignment]
+            _sys.stderr = None  # type: ignore[assignment]
+            with self.assertRaises(SystemExit) as ctx:
+                app_main.main(["--cli", "--version"])
+            self.assertEqual(ctx.exception.code, 0)
+        finally:
+            if _sys.stdout is not None and _sys.stdout is not orig_out:
+                _sys.stdout.close()
+            if _sys.stderr is not None and _sys.stderr is not orig_err:
+                _sys.stderr.close()
+            _sys.stdout, _sys.stderr = orig_out, orig_err
 
 
 if __name__ == "__main__":

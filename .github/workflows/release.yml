@@ -1,0 +1,133 @@
+name: CI & Windows Release Build
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Unit Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run unit test suite
+        run: python -W error -m unittest discover -s tests -v
+
+  build-windows:
+    name: Build Windows Executable
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Download static FFmpeg (Windows essentials)
+        shell: pwsh
+        run: |
+          $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-essentials.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+
+          Write-Host "Downloading static FFmpeg from $url ..."
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $ffmpegExe = Get-ChildItem -Path $extractDir -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe was not found inside the downloaded archive."
+          }
+          Copy-Item -Path $ffmpegExe.FullName -Destination ".\ffmpeg.exe" -Force
+          .\ffmpeg.exe -version | Select-Object -First 2
+
+      - name: Build standalone AdobeConnectConverter.exe
+        shell: pwsh
+        run: |
+          python scripts/build_exe.py --ffmpeg .\ffmpeg.exe
+          if (-not (Test-Path "dist\AdobeConnectConverter.exe")) {
+            throw "Build failed: dist\AdobeConnectConverter.exe not found."
+          }
+          $sizeMB = [math]::Round((Get-Item "dist\AdobeConnectConverter.exe").Length / 1MB, 2)
+          Write-Host "Built dist\AdobeConnectConverter.exe ($sizeMB MB)"
+
+      - name: Smoke test CLI entry inside executable
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath ".\dist\AdobeConnectConverter.exe" -ArgumentList "--cli", "--version" -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) {
+            throw "Executable smoke test failed with exit code $($proc.ExitCode)"
+          }
+          Write-Host "Smoke test passed (exit code 0)."
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "dist\AdobeConnectConverter.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  AdobeConnectConverter.exe" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AdobeConnectConverter-windows-x64
+          path: |
+            dist/AdobeConnectConverter.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Adobe Connect Downloader & Converter (${{ github.ref_name }})
+
+            ### Windows Standalone Executable (No Python or FFmpeg Installation Needed)
+            Download **`AdobeConnectConverter.exe`** below—FFmpeg is already bundled inside.
+
+            ### Quick Start
+            1. Open your recorded class from your university LMS so it loads in your browser.
+            2. Copy the full URL from the browser address bar (ensure it includes `?session=...`).
+            3. Turn off VPN/proxy if your university server restricts foreign IPs.
+            4. Paste the URL in the app, click **Add to Queue**, and hit **Start Conversion**.
+
+            > **Note on Windows SmartScreen:** Because this open-source executable is not code-signed with a commercial certificate, Windows may show a *"Windows protected your PC"* prompt on first run. Click **More info → Run anyway**, or verify the file against `SHA256SUMS.txt`.
+          files: |
+            dist/AdobeConnectConverter.exe
+            dist/SHA256SUMS.txt
