@@ -1,0 +1,309 @@
+"""Unit and local-socket integration tests for AMF0 codec, entity extraction, and RTMPClient."""
+
+import json
+import os
+import socket
+import struct
+import tempfile
+import threading
+import unittest
+
+from ac_converter import downloader_rtmp as rd
+from ac_converter.models import RTMPEndpoint, SessionMeta
+
+
+def _srv_recv_exact(conn: socket.socket, n: int, buf: bytearray) -> bytes:
+    while len(buf) < n:
+        c = conn.recv(4096)
+        if not c:
+            raise EOFError()
+        buf.extend(c)
+    out = bytes(buf[:n])
+    del buf[:n]
+    return out
+
+
+def _srv_send_chunked(
+    conn: socket.socket,
+    csid: int,
+    msg_type: int,
+    msid: int,
+    payload: bytes,
+    ts: int = 0,
+    chunk_size: int = 128,
+) -> None:
+    total = len(payload)
+    off = 0
+    first = True
+    while off < total or (first and total == 0):
+        part = payload[off : off + chunk_size]
+        if first:
+            hdr = bytes([
+                csid & 0x3F,
+                (ts >> 16) & 0xFF,
+                (ts >> 8) & 0xFF,
+                ts & 0xFF,
+                (total >> 16) & 0xFF,
+                (total >> 8) & 0xFF,
+                total & 0xFF,
+                msg_type,
+            ]) + struct.pack("<I", msid)
+            first = False
+        else:
+            hdr = bytes([(3 << 6) | (csid & 0x3F)])
+        conn.sendall(hdr + part)
+        off += len(part)
+        if total == 0:
+            break
+
+
+class TestRTMPClient(unittest.TestCase):
+    def test_amf0_roundtrip(self) -> None:
+        sample = [
+            "connect",
+            1.0,
+            {
+                "app": "?rtmp://localhost:8506/flvplayeras3app/7/4248416-1/output",
+                "fpad": False,
+                "flag": True,
+                "nothing": None,
+                "arr": [1.0, "two", {"nested": "ok"}],
+                "longstr": "X" * 70000,
+            },
+        ]
+        decoded = rd.amf0_decode_all(rd.amf0_encode_many(*sample))
+        self.assertEqual(decoded, sample)
+
+    def test_connect_candidates_prioritize_ticket_and_ott(self) -> None:
+        meta = SessionMeta(
+            raw_url="https://online4.tabrizu.ac.ir/p1/",
+            page_url="https://online4.tabrizu.ac.ir/p1/",
+            host="online4.tabrizu.ac.ir",
+            rtmp=RTMPEndpoint(
+                scheme="rtmps",
+                host="online4.tabrizu.ac.ir",
+                port=2443,
+                use_tls=True,
+                origin_prefix="rtmp://localhost:8506/",
+            ),
+            app_instance="7/4248416-1/output/",
+            stream_name="/content/7/4248416-1/output/",
+            session_token="breezDEMO",
+            ticket="demoTicket",
+            ott="demoOtt",
+        )
+        cands = rd.build_connect_candidates(meta)
+        # Candidate #1 must be edge-origin app with ticket extra_arg
+        self.assertEqual(cands[0][0], "?rtmp://localhost:8506/flvplayeras3app/7/4248416-1/output")
+        self.assertEqual(cands[0][3], ("demoTicket",))
+
+    def test_extract_session_entities(self) -> None:
+        events = [
+            {
+                "time_ms": 0,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "layoutManagerSerialized",
+                        "layouts": {
+                            "L1": {
+                                "modules": {
+                                    "20": {"indexInfo": {"fileName": "FtContent1", "type": "FtContent"}},
+                                    "2": {"indexInfo": {"fileName": "FtChat0", "type": "FtChat"}},
+                                }
+                            }
+                        },
+                    },
+                ],
+            },
+            {
+                "time_ms": 15376,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "StreamManagerId_Mainstream",
+                        "streamAdded": {
+                            "streamId": "cameraVoip_0",
+                            "streamName": "/cameraVoip_0_3",
+                            "streamType": "cameraVoip",
+                        },
+                    },
+                ],
+            },
+            {
+                "time_ms": 48901,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "StreamManagerId_Mainstream",
+                        "streamRemoved": {
+                            "streamId": "cameraVoip_0",
+                            "streamName": "/cameraVoip_0_3",
+                            "streamType": "cameraVoip",
+                        },
+                    },
+                ],
+            },
+            {
+                "time_ms": 296722,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "ContentManagerId_Mainstream",
+                        "setContentSo": {
+                            "newValue": {
+                                "ctID": 8.0,
+                                "documentDescriptor": {
+                                    "theName": "slides.pptx",
+                                    "theType": "producer-hybrid",
+                                    "playbackFileNameHTMLClient": "/_a7/pxg24akgz2cg/default/viewer.swf",
+                                    "totalSlides": 13,
+                                    "contentW": 960,
+                                    "contentH": 550,
+                                },
+                            }
+                        },
+                    },
+                ],
+            },
+        ]
+        media, pods, contents = rd.extract_session_entities(events)
+        # Only the exact streamName cameraVoip_0_3 must be extracted (NOT cameraVoip_0 or cameraVoip)
+        self.assertEqual([m.stem for m in media], ["cameraVoip_0_3"])
+        self.assertEqual(media[0].start_ms, 15376)
+        self.assertEqual(media[0].end_ms, 48901)
+        self.assertEqual([p.file_name for p in pods], ["FtContent1"])
+        self.assertIn("8", contents)
+        self.assertEqual(contents["8"].content_type, "producer-hybrid")
+        self.assertEqual(contents["8"].total_slides, 13)
+
+    def test_end_to_end_mock_rtmp_download_with_pod_stream(self) -> None:
+        ready = threading.Event()
+        port_holder: list[int] = []
+
+        def run_server() -> None:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port_holder.append(srv.getsockname()[1])
+            ready.set()
+            conn, _ = srv.accept()
+            buf = bytearray()
+            try:
+                assert _srv_recv_exact(conn, 1, buf) == b"\x03"
+                c1 = _srv_recv_exact(conn, 1536, buf)
+                s1 = b"\x00" * 8 + b"\x33" * 1528
+                conn.sendall(b"\x03" + s1 + c1)
+                assert _srv_recv_exact(conn, 1536, buf) == s1
+
+                in_cs = 128
+                states: dict[int, list] = {}
+                next_sid = 1
+
+                def read_msg():
+                    nonlocal in_cs
+                    while True:
+                        b0 = _srv_recv_exact(conn, 1, buf)[0]
+                        fmt = (b0 >> 6) & 3
+                        csid = b0 & 0x3F
+                        st = states.setdefault(csid, [0, 0, 0, 0, bytearray()])
+                        if fmt == 0:
+                            h = _srv_recv_exact(conn, 11, buf)
+                            st[0] = (h[0] << 16) | (h[1] << 8) | h[2]
+                            st[1] = (h[3] << 16) | (h[4] << 8) | h[5]
+                            st[2] = h[6]
+                            st[3] = struct.unpack("<I", h[7:11])[0]
+                            st[4].clear()
+                        rem = st[1] - len(st[4])
+                        st[4].extend(_srv_recv_exact(conn, min(rem, in_cs), buf))
+                        if len(st[4]) == st[1]:
+                            data = bytes(st[4])
+                            st[4].clear()
+                            if st[2] == 1:
+                                in_cs = struct.unpack(">I", data[:4])[0]
+                                continue
+                            return st[2], st[0], st[3], data
+
+                while True:
+                    try:
+                        mtype, ts, msid, data = read_msg()
+                    except EOFError:
+                        break
+                    if mtype != 20:
+                        continue
+                    vals = rd.amf0_decode_all(data)
+                    cmd, tx = vals[0], vals[1]
+                    if cmd == "connect":
+                        res = rd.amf0_encode_many("_result", tx, {}, {"code": "NetConnection.Connect.Success"})
+                        _srv_send_chunked(conn, 3, 20, 0, res)
+                    elif cmd == "createStream":
+                        sid = next_sid
+                        next_sid += 1
+                        res = rd.amf0_encode_many("_result", tx, None, float(sid))
+                        _srv_send_chunked(conn, 3, 20, 0, res)
+                    elif cmd == "play":
+                        sname = vals[3]
+                        if sname == "mainstream":
+                            e1 = rd.amf0_encode_many(
+                                "playEvent",
+                                {"modules": {"20": {"indexInfo": {"fileName": "FtContent1", "type": "FtContent"}}}},
+                            )
+                            e2 = rd.amf0_encode_many(
+                                "playEvent",
+                                {"streamAdded": {"streamName": "/cameraVoip_0_3", "streamType": "cameraVoip"}},
+                            )
+                            _srv_send_chunked(conn, 5, 18, msid, e1, ts=0)
+                            _srv_send_chunked(conn, 5, 18, msid, e2, ts=1000)
+                        elif sname == "ftcontent1":
+                            p1 = rd.amf0_encode_many(
+                                "playEvent", {"setPdfContentSo": {"pageNumber": 1.0, "ctID": 9.0}}
+                            )
+                            p2 = rd.amf0_encode_many(
+                                "playEvent", {"setPdfContentSo": {"pageNumber": 2.0, "ctID": 9.0}}
+                            )
+                            _srv_send_chunked(conn, 5, 18, msid, p1, ts=5000)
+                            _srv_send_chunked(conn, 5, 18, msid, p2, ts=15000)
+                        elif sname == "cameraVoip_0_3":
+                            _srv_send_chunked(conn, 5, 8, msid, b"\xaf\x00\x11\x90", ts=0)
+                            _srv_send_chunked(conn, 5, 8, msid, b"\xaf\x01" + b"\xaa" * 1200, ts=40)
+                        _srv_send_chunked(conn, 2, 4, 0, struct.pack(">HI", 1, msid))
+                        stop = rd.amf0_encode_many("onStatus", 0.0, None, {"code": "NetStream.Play.Stop"})
+                        _srv_send_chunked(conn, 5, 20, msid, stop)
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=run_server, daemon=True)
+        t.start()
+        ready.wait(5)
+        port = port_holder[0]
+
+        orig_fetch = rd.fetch_session_metadata
+        rd.fetch_session_metadata = lambda *a, **kw: SessionMeta(
+            raw_url="http://127.0.0.1/demo",
+            page_url="http://127.0.0.1/demo",
+            host="127.0.0.1",
+            rtmp=RTMPEndpoint(scheme="rtmp", host="127.0.0.1", port=port, use_tls=False),
+            app_instance="7/4248416-1/output/",
+            ticket="demoTicket",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                result = rd.download_recording_via_rtmps("http://127.0.0.1/demo", td, log_fn=lambda _m: None)
+                self.assertTrue(os.path.exists(result.mainstream_json))
+                self.assertTrue(os.path.exists(result.manifest_json))
+                self.assertEqual(len(result.pod_streams), 1)
+                self.assertEqual(result.pod_streams[0].event_count, 2)
+                with open(result.pod_streams[0].events_path, encoding="utf-8") as pf:
+                    pod_data = json.load(pf)
+                self.assertEqual(pod_data[1]["time_ms"], 15000)
+                self.assertEqual(len(result.media_streams), 1)
+                self.assertTrue(os.path.exists(result.media_streams[0].filepath))
+        finally:
+            rd.fetch_session_metadata = orig_fetch
+            t.join(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
