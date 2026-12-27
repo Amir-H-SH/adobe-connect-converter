@@ -1,0 +1,4 @@
+sv-ttk>=2.6.0
+tkinterdnd2>=0.4.2
+pypdfium2>=4.30.0
+Pillow>=10.0.0
