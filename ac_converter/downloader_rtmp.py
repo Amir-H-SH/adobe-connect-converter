@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import struct
@@ -344,7 +345,7 @@ class RTMPClient:
 
     def connect_socket(self) -> None:
         raw_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        raw_sock.settimeout(1.0)
+        raw_sock.settimeout(self.timeout)
         if self.use_tls:
             ctx = ssl.create_default_context()
             if not self.verify_ssl:
@@ -359,7 +360,7 @@ class RTMPClient:
             except ssl.SSLCertVerificationError:
                 raw_sock.close()
                 raw_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-                raw_sock.settimeout(1.0)
+                raw_sock.settimeout(self.timeout)
                 ctx2 = ssl._create_unverified_context()
                 self.sock = ctx2.wrap_socket(raw_sock, server_hostname=self.host)
         else:
@@ -380,20 +381,31 @@ class RTMPClient:
     def _send_all(self, data: bytes | bytearray) -> None:
         self._check_cancel()
         assert self.sock is not None
-        view = memoryview(data)
-        total = len(view)
-        sent = 0
+        raw = bytes(data)
+        if not raw:
+            return
         deadline = time.monotonic() + self.timeout
-        while sent < total:
+        while True:
             self._check_cancel()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise RTMPError("Timed out waiting to send data to RTMP server.")
             try:
-                n = self.sock.send(view[sent:])
-                if n <= 0:
-                    raise RTMPError("RTMP socket closed while sending.")
-                sent += n
-            except socket.timeout:
-                if time.monotonic() > deadline:
-                    raise RTMPError("Timed out sending data to RTMP server.")
+                _, writable, _ = select.select([], [self.sock], [], min(1.0, rem))
+            except (OSError, ValueError) as e:
+                raise RTMPError(f"RTMP socket error while waiting to send: {e}") from e
+            if writable:
+                break
+
+        # Perform SSL/TCP sendall with full timeout so a 1s poll timeout never
+        # aborts mid-SSL_write and triggers OpenSSL [SSL: BAD_LENGTH].
+        self.sock.settimeout(max(5.0, deadline - time.monotonic()))
+        try:
+            self.sock.sendall(raw)
+        except socket.timeout as e:
+            raise RTMPError("Timed out sending data to RTMP server.") from e
+        except (ConnectionResetError, BrokenPipeError, ssl.SSLError, OSError) as e:
+            raise RTMPError(f"RTMP send failed: {e}") from e
 
     def _read_exact(self, n: int, idle_timeout: float | None = None) -> bytes:
         assert self.sock is not None
@@ -402,6 +414,20 @@ class RTMPClient:
 
         while len(self._recv_buf) < n:
             self._check_cancel()
+            has_pending = isinstance(self.sock, ssl.SSLSocket) and self.sock.pending() > 0
+            if not has_pending:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Timed out reading from RTMP server.")
+                try:
+                    readable, _, _ = select.select([self.sock], [], [], min(1.0, rem))
+                except (OSError, ValueError) as e:
+                    raise EOFError(f"RTMP socket error while reading ({e}).") from e
+                if not readable:
+                    continue
+
+            rem = max(1.0, deadline - time.monotonic())
+            self.sock.settimeout(rem)
             try:
                 chunk = self.sock.recv(max(4096, n - len(self._recv_buf)))
                 if not chunk:
@@ -414,6 +440,8 @@ class RTMPClient:
                     raise TimeoutError("Timed out reading from RTMP server.")
             except (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError) as e:
                 raise EOFError(f"RTMP connection closed by peer ({e}).") from e
+            except ssl.SSLError as e:
+                raise RTMPError(f"TLS read error: {e}") from e
 
         out = bytes(self._recv_buf[:n])
         del self._recv_buf[:n]
@@ -1365,7 +1393,11 @@ def _download_single_flv(
     progress_cb: Callable[[int, int, float, float | None], None] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> bool:
-    """Play a single audio/video stream over RTMP and save it as a standard .flv file."""
+    """
+    Play a single audio/video stream over RTMP and save it as a standard .flv file.
+    Automatically continues across 1-hour AMS 5 caps via fresh play(start_ms) and raises
+    RTMPError if a stream stalls far short of its declared duration so the caller can reconnect.
+    """
     raw_pref = stream_prefix[4:] if stream_prefix.startswith("flv:") else stream_prefix
     name_candidates = list(
         dict.fromkeys([
@@ -1380,21 +1412,88 @@ def _download_single_flv(
     for cand in name_candidates:
         try:
             with FLVWriter(dest_path) as writer:
-                def _on_media(mtype: int, ts: int, data: bytes) -> None:
-                    writer.write_tag(mtype, ts, data)
+                max_written_ts = -1
 
-                def _on_data(ts: int, raw_data: bytes, _vals: list[Any]) -> None:
-                    writer.write_tag(18, ts, raw_data)
+                def _make_media_cb(min_ts_cut: int):
+                    def _on_media(mtype: int, ts: int, data: bytes) -> None:
+                        nonlocal max_written_ts
+                        if min_ts_cut >= 0:
+                            # Skip duplicate AAC/AVC sequence headers and already-written frames
+                            if mtype == 8 and len(data) >= 2 and (data[0] >> 4) == 10 and data[1] == 0:
+                                return
+                            if mtype == 9 and len(data) >= 2 and (data[0] & 0x0F) == 7 and data[1] == 0:
+                                return
+                            if ts <= min_ts_cut:
+                                return
+                        if ts > max_written_ts:
+                            max_written_ts = ts
+                        writer.write_tag(mtype, ts, data)
+                    return _on_media
 
+                def _make_data_cb(is_resume: bool):
+                    def _on_data(ts: int, raw_data: bytes, _vals: list[Any]) -> None:
+                        if is_resume:
+                            return
+                        writer.write_tag(18, ts, raw_data)
+                    return _on_data
+
+                state: dict[str, Any] = {}
                 _play_stream_to_handler(
                     client,
                     cand,
-                    on_media_packet=_on_media,
-                    on_data_packet=_on_data,
+                    on_media_packet=_make_media_cb(-1),
+                    on_data_packet=_make_data_cb(False),
                     cancel_event=cancel_event,
                     progress_cb=progress_cb,
                     log_fn=log_fn,
+                    start_ms=0.0,
+                    state_out=state,
                 )
+
+                dur_ms = float(state.get("duration_ms", 0.0) or 0.0)
+                resume_tries = 0
+                while (
+                    not state.get("completed")
+                    and dur_ms > 0.0
+                    and max_written_ts >= 0
+                    and max_written_ts < (dur_ms - 5000.0)
+                    and resume_tries < 6
+                ):
+                    resume_tries += 1
+                    prev_max = max_written_ts
+                    resume_at = float(max(0, prev_max - 500))
+                    if log_fn:
+                        log_fn(
+                            f"[*] Continuing media '{stem}' from {prev_max / 1000:.1f}s "
+                            f"/ {dur_ms / 1000:.1f}s (chunk #{resume_tries + 1})..."
+                        )
+                    state2: dict[str, Any] = {}
+                    _play_stream_to_handler(
+                        client,
+                        cand,
+                        on_media_packet=_make_media_cb(prev_max),
+                        on_data_packet=_make_data_cb(True),
+                        cancel_event=cancel_event,
+                        progress_cb=progress_cb,
+                        log_fn=log_fn,
+                        start_ms=resume_at,
+                        state_out=state2,
+                    )
+                    state = state2
+                    if max_written_ts <= prev_max + 200:
+                        break
+
+                incomplete_media = (
+                    not state.get("completed")
+                    and dur_ms > 15000.0
+                    and max_written_ts < (dur_ms - 10000.0)
+                )
+
+            if incomplete_media:
+                raise RTMPError(
+                    f"Stream '{stem}' ended early at {max_written_ts / 1000:.1f}s / {dur_ms / 1000:.1f}s."
+                )
+
             if os.path.exists(dest_path) and os.path.getsize(dest_path) > 13:
                 return True
         except RTMPStreamNotFoundError as e:
@@ -1549,6 +1648,41 @@ def download_recording_via_rtmps(
             f"{len(contents)} presentation asset(s)"
         )
 
+        def _reconnect_with_fresh_ticket() -> RTMPClient:
+            """Re-fetch launch metadata using the session cookie to obtain a fresh one-time ticket."""
+            nonlocal meta, active_candidate
+            try:
+                fresh_meta = fetch_session_metadata(
+                    raw_url,
+                    session_token=session_token or meta.session_token,
+                    log_fn=None,
+                )
+                fresh_cands = build_connect_candidates(fresh_meta)
+                for f_idx, f_cand in enumerate(fresh_cands[:6], 1):
+                    try:
+                        c_new, _ = _connect_single_candidate(
+                            fresh_meta,
+                            f_cand,
+                            cancel_event=cancel_event,
+                            log_fn=log_fn,
+                            label=f"(reconnect #{f_idx})",
+                        )
+                        meta = fresh_meta
+                        active_candidate = f_cand
+                        return c_new
+                    except RTMPCancelledError:
+                        raise
+                    except Exception:
+                        continue
+            except RTMPCancelledError:
+                raise
+            except Exception as meta_err:
+                log_fn(f"[-] Could not refresh RTMPS ticket ({meta_err}); retrying cached candidate...")
+            c_fallback, _ = _connect_single_candidate(
+                meta, active_candidate, cancel_event=cancel_event, log_fn=log_fn, label="(reconnect)"
+            )
+            return c_fallback
+
         # Download pod streams (FtContent* / FtStage*) for slide-navigation timeline
         raw_pref = resolved_prefix[4:] if resolved_prefix.startswith("flv:") else resolved_prefix
         for pod in pod_streams:
@@ -1568,16 +1702,12 @@ def download_recording_via_rtmps(
                 ])
             )
             try:
-                def _reconnect_pod() -> RTMPClient:
-                    c_new, _ = _connect_single_candidate(meta, active_candidate, cancel_event=cancel_event)
-                    return c_new
-
                 pod_events, _, client = _download_data_stream_events(
                     client,
                     pod_cands,
                     cancel_event=cancel_event,
                     log_fn=log_fn,
-                    reconnect_fn=_reconnect_pod,
+                    reconnect_fn=_reconnect_with_fresh_ticket,
                 )
                 pod_json_path = os.path.join(work_dir, f"{base_lower}.json")
                 with open(pod_json_path, "w", encoding="utf-8") as pf:
@@ -1632,11 +1762,9 @@ def download_recording_via_rtmps(
             except RTMPCancelledError:
                 raise
             except Exception as e:
-                log_fn(f"[-] Stream {mstream.stem} interrupted ({e}); reconnecting once...")
+                log_fn(f"[-] Stream {mstream.stem} interrupted ({e}); reconnecting with fresh ticket...")
                 client.close()
-                client, _ = _connect_single_candidate(
-                    meta, active_candidate, cancel_event=cancel_event
-                )
+                client = _reconnect_with_fresh_ticket()
                 ok = _download_single_flv(
                     client,
                     resolved_prefix,
