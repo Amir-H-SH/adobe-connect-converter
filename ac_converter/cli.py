@@ -9,7 +9,7 @@ import sys
 import threading
 
 from . import __version__
-from .engine import ConversionEngine
+from .engine import ConversionEngine, get_default_output_dir
 from .models import JobConfig
 
 QUALITY_PRESETS: dict[str, tuple[int, int]] = {
@@ -40,8 +40,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-o",
         "--output",
-        default="./downloads",
-        help="Output directory for rendered MP4/MP3 files (default: ./downloads)",
+        default=None,
+        help="Output directory for rendered MP4/MP3 files (default: Desktop/Adobe Connect Downloads)",
     )
     parser.add_argument(
         "-n",
@@ -79,7 +79,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-export-slides",
         action="store_true",
-        help="Do not copy original PDF/PPTX presentation files into <name>_assets/",
+        help="Do not copy original PDF/PPTX presentation files into <name>/",
     )
     parser.add_argument(
         "--keep-zip",
@@ -128,7 +128,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         return 1
 
     width, height = QUALITY_PRESETS[args.quality]
-    out_dir = os.path.abspath(args.output)
+    out_dir = os.path.abspath(args.output or get_default_output_dir())
     os.makedirs(out_dir, exist_ok=True)
 
     cancel_event = threading.Event()

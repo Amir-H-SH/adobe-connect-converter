@@ -103,7 +103,9 @@ class TestEngineAndCLI(unittest.TestCase):
                 res = engine.process_work_dir(work_dir, cfg)
 
             self.assertEqual(res.status, "ok")
-            self.assertTrue(res.output_path.endswith("rehab_class.mp4"))
+            expected_bundle = os.path.join(out_dir, "rehab_class")
+            self.assertEqual(res.output_path, os.path.join(expected_bundle, "rehab_class.mp4"))
+            self.assertTrue(os.path.exists(os.path.join(expected_bundle, "eraee.pdf")))
             self.assertEqual(len(captured_concat), 1)
             self.assertIsNotNone(captured_concat[0])
             assert captured_concat[0] is not None
@@ -135,6 +137,44 @@ class TestEngineAndCLI(unittest.TestCase):
                 rc = run_cli([work_dir, "-o", out_dir, "-f", "mp3", "-n", "audio_test"])
             self.assertEqual(rc, 0)
             self.assertTrue(os.path.exists(os.path.join(out_dir, "audio_test.mp3")))
+
+
+
+    def test_single_file_placed_directly_when_no_extra_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = os.path.join(td, "audio_only")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(work_dir)
+            os.makedirs(out_dir)
+
+            with open(os.path.join(work_dir, "cameraVoip_0_1.flv"), "wb") as f:
+                f.write(b"FLV" + b"\x00" * 2048)
+            with open(os.path.join(work_dir, "mainstream.xml"), "w", encoding="utf-8") as f:
+                f.write('<root><Message time="0">streamAdded cameraVoip_0_1</Message></root>')
+
+            def fake_render(**kwargs):
+                with open(kwargs["output_filepath"], "wb") as out_f:
+                    out_f.write(b"\x00" * 512)
+                return True
+
+            with (
+                patch("ac_converter.engine.probe_media", return_value=(True, False, 10.0)),
+                patch("ac_converter.engine.render_session", side_effect=fake_render),
+            ):
+                engine = ConversionEngine(log_fn=lambda _m: None)
+                cfg = JobConfig(output_dir=out_dir, output_name="solo_lecture", output_format="mp4")
+                res = engine.process_work_dir(work_dir, cfg)
+
+            self.assertEqual(res.status, "ok")
+            # No slides exported -> placed directly in out_dir without subfolder!
+            self.assertEqual(res.output_path, os.path.join(out_dir, "solo_lecture.mp4"))
+            self.assertFalse(os.path.isdir(os.path.join(out_dir, "solo_lecture")))
+
+    def test_default_output_dir_points_to_desktop_folder(self) -> None:
+        from ac_converter.engine import DEFAULT_OUTPUT_FOLDER_NAME, get_default_output_dir
+
+        d = get_default_output_dir()
+        self.assertEqual(os.path.basename(d), DEFAULT_OUTPUT_FOLDER_NAME)
 
 
 if __name__ == "__main__":
