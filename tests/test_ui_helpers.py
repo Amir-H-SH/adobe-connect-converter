@@ -142,5 +142,21 @@ class TestUIAndPackaging(unittest.TestCase):
             _sys.stdout, _sys.stderr = orig_out, orig_err
 
 
+
+    def test_compute_window_geometry_scales_and_clamps_for_hidpi(self) -> None:
+        from ac_converter.ui.app import compute_window_geometry
+
+        # Standard 100% DPI on 1920x1080
+        self.assertEqual(compute_window_geometry(920, 720, 1920, 1080, 1.0), (920, 720))
+
+        # 150% DPI on 1920x1080 laptop: width scales to 1380, height clamps cleanly inside 1080 - 135 = 945
+        w150, h150 = compute_window_geometry(920, 720, 1920, 1080, 1.5)
+        self.assertEqual(w150, 1380)
+        self.assertEqual(h150, 945)
+
+        # 200% DPI on 4K display (3840x2160): full 2x scale fits comfortably
+        self.assertEqual(compute_window_geometry(920, 720, 3840, 2160, 2.0), (1840, 1440))
+
+
 if __name__ == "__main__":
     unittest.main()

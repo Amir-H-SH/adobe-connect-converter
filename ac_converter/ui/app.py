@@ -179,6 +179,68 @@ def _check_ffmpeg_available() -> tuple[bool, str]:
     return False, ff
 
 
+def enable_windows_dpi_awareness() -> bool:
+    """
+    Enable native High-DPI rendering on Windows before creating the Tk root window.
+    Prevents Windows from bitmap-stretching the UI (which causes blurry text & borders)
+    on 125% / 150% / 200% display scaling.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        # System DPI Aware (1) gives crisp native rendering across Windows 8.1 / 10 / 11
+        # without Tk losing layout sync on WM_DPICHANGED.
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            return True
+        except (AttributeError, OSError):
+            ctypes.windll.user32.SetProcessDPIAware()
+            return True
+    except Exception:
+        return False
+
+
+def compute_window_geometry(
+    base_w: int,
+    base_h: int,
+    screen_w: int,
+    screen_h: int,
+    dpi_scale: float = 1.0,
+) -> tuple[int, int]:
+    """Scale a base logical window size by `dpi_scale` while keeping it inside the screen bounds."""
+    scale = max(1.0, min(2.5, float(dpi_scale)))
+    margin_x = int(round(60 * scale))
+    margin_y = int(round(90 * scale))
+    max_w = max(480, screen_w - margin_x) if screen_w > 0 else int(round(base_w * scale))
+    max_h = max(400, screen_h - margin_y) if screen_h > 0 else int(round(base_h * scale))
+    return min(int(round(base_w * scale)), max_w), min(int(round(base_h * scale)), max_h)
+
+
+def _apply_windows_titlebar_theme(window: tk.Misc, dark: bool) -> None:
+    """Sync the Windows 10/11 native title bar with the active Dark/Light theme."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        if not hwnd:
+            hwnd = window.winfo_id()
+        val = ctypes.c_int(1 if dark else 0)
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 20H1+), 19 = older Win10 builds
+        for attr in (20, 19):
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+            )
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
 def _find_window_icon() -> str | None:
     """Locate a bundled or local .ico / .png icon inside `assets/` for the Tk window."""
     search_roots: list[str] = []
@@ -220,9 +282,13 @@ class AdobeConnectConverterApp:
 
     def __init__(self, root: tk.Tk):
         self.root = root
+        self._dpi_scale = self._detect_dpi_scale()
         self.root.title(f"Adobe Connect Converter v{__version__}")
-        self.root.geometry("920x730")
-        self.root.minsize(790, 630)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        win_w, win_h = compute_window_geometry(920, 720, sw, sh, self._dpi_scale)
+        min_w, min_h = compute_window_geometry(780, 610, sw, sh, self._dpi_scale)
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(min(min_w, win_w), min(min_h, win_h))
 
         self._theme = "dark"
         self._window_icon_ref = None
@@ -250,6 +316,7 @@ class AdobeConnectConverterApp:
 
         if HAS_SV_TTK:
             sv_ttk.set_theme(self._theme)
+        _apply_windows_titlebar_theme(self.root, dark=(self._theme == "dark"))
 
         self._configure_styles()
         self._build_ui()
@@ -259,6 +326,22 @@ class AdobeConnectConverterApp:
         self._bind_menu_dismiss_handlers()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._drain_ui_queue)
+
+    def _detect_dpi_scale(self) -> float:
+        """Return display DPI scale factor on Windows (e.g. 1.25 / 1.5 / 2.0); 1.0 elsewhere."""
+        if sys.platform != "win32":
+            return 1.0
+        try:
+            dpi = float(self.root.winfo_fpixels("1i"))
+            if dpi > 0:
+                return max(1.0, min(2.5, dpi / 96.0))
+        except Exception:
+            pass
+        return 1.0
+
+    def _px(self, logical_px: int) -> int:
+        """Scale a 96-DPI logical pixel size to physical pixels for High-DPI Windows displays."""
+        return max(1, int(round(logical_px * self._dpi_scale)))
 
     def _apply_window_icon(self) -> None:
         """Apply application icon from assets/ across Windows and Linux."""
@@ -282,10 +365,10 @@ class AdobeConnectConverterApp:
         """Fine-tune ttk spacing and Treeview row height so Persian & English text breathe cleanly."""
         style = ttk.Style(self.root)
         try:
-            style.configure("Treeview", rowheight=28)
-            style.configure("Primary.Accent.TButton", padding=(16, 7))
-            style.configure("Action.TButton", padding=(12, 7))
-            style.configure("Compact.TButton", padding=(10, 5))
+            style.configure("Treeview", rowheight=self._px(28))
+            style.configure("Primary.Accent.TButton", padding=(self._px(16), self._px(7)))
+            style.configure("Action.TButton", padding=(self._px(12), self._px(7)))
+            style.configure("Compact.TButton", padding=(self._px(10), self._px(5)))
         except tk.TclError:
             pass
 
@@ -297,8 +380,8 @@ class AdobeConnectConverterApp:
         container = ttk.Frame(self.root, padding=(14, 10, 14, 12))
         container.pack(fill=tk.BOTH, expand=True)
         container.columnconfigure(0, weight=1)
-        container.rowconfigure(1, weight=3, minsize=225)  # Notebook (URL / Local tabs)
-        container.rowconfigure(5, weight=2, minsize=150)  # Activity Log
+        container.rowconfigure(1, weight=3, minsize=self._px(195))  # Notebook (URL / Local tabs)
+        container.rowconfigure(5, weight=2, minsize=self._px(130))  # Activity Log
 
         # --- Minimal Top Bar (Help & About + Theme Toggle) ---
         topbar = ttk.Frame(container)
@@ -459,10 +542,10 @@ class AdobeConnectConverterApp:
         self.url_tree.heading("source", text="Recording URL")
         self.url_tree.heading("status", text="Status")
 
-        self.url_tree.column("idx", width=36, minwidth=32, stretch=False, anchor=tk.CENTER)
-        self.url_tree.column("name", width=220, minwidth=140, stretch=False)
-        self.url_tree.column("source", width=430, minwidth=220, stretch=True)
-        self.url_tree.column("status", width=110, minwidth=90, stretch=False, anchor=tk.CENTER)
+        self.url_tree.column("idx", width=self._px(36), minwidth=self._px(32), stretch=False, anchor=tk.CENTER)
+        self.url_tree.column("name", width=self._px(220), minwidth=self._px(140), stretch=False)
+        self.url_tree.column("source", width=self._px(430), minwidth=self._px(220), stretch=True)
+        self.url_tree.column("status", width=self._px(110), minwidth=self._px(90), stretch=False, anchor=tk.CENTER)
 
         scroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.url_tree.yview)
         self.url_tree.configure(yscrollcommand=scroll.set)
@@ -500,11 +583,11 @@ class AdobeConnectConverterApp:
         self.local_tree.heading("source", text="Local Path")
         self.local_tree.heading("status", text="Status")
 
-        self.local_tree.column("idx", width=36, minwidth=32, stretch=False, anchor=tk.CENTER)
-        self.local_tree.column("kind", width=66, minwidth=55, stretch=False, anchor=tk.CENTER)
-        self.local_tree.column("name", width=210, minwidth=130, stretch=False)
-        self.local_tree.column("source", width=380, minwidth=200, stretch=True)
-        self.local_tree.column("status", width=110, minwidth=90, stretch=False, anchor=tk.CENTER)
+        self.local_tree.column("idx", width=self._px(36), minwidth=self._px(32), stretch=False, anchor=tk.CENTER)
+        self.local_tree.column("kind", width=self._px(66), minwidth=self._px(55), stretch=False, anchor=tk.CENTER)
+        self.local_tree.column("name", width=self._px(210), minwidth=self._px(130), stretch=False)
+        self.local_tree.column("source", width=self._px(380), minwidth=self._px(200), stretch=True)
+        self.local_tree.column("status", width=self._px(110), minwidth=self._px(90), stretch=False, anchor=tk.CENTER)
 
         scroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.local_tree.yview)
         self.local_tree.configure(yscrollcommand=scroll.set)
@@ -571,10 +654,14 @@ class AdobeConnectConverterApp:
         self._close_active_menu()
         dlg = tk.Toplevel(self.root)
         dlg.title("Help & About")
-        dlg.geometry("560x450")
-        dlg.minsize(500, 400)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        dw, dh = compute_window_geometry(560, 460, sw, sh, self._dpi_scale)
+        dmw, dmh = compute_window_geometry(480, 380, sw, sh, self._dpi_scale)
+        dlg.geometry(f"{dw}x{dh}")
+        dlg.minsize(min(dmw, dw), min(dmh, dh))
         dlg.transient(self.root)
         dlg.grab_set()
+        _apply_windows_titlebar_theme(dlg, dark=(self._theme == "dark"))
 
         wrap = ttk.Frame(dlg, padding=14)
         wrap.pack(fill=tk.BOTH, expand=True)
@@ -679,6 +766,7 @@ class AdobeConnectConverterApp:
             return
         self._theme = "light" if self._theme == "dark" else "dark"
         sv_ttk.set_theme(self._theme)
+        _apply_windows_titlebar_theme(self.root, dark=(self._theme == "dark"))
         self._configure_styles()
         self._apply_log_colors()
         self.theme_btn.configure(text="Dark Theme" if self._theme == "light" else "Light Theme")
@@ -1231,7 +1319,8 @@ class AdobeConnectConverterApp:
 
 
 def launch_gui() -> None:
-    """Create the root Tk window (with Drag & Drop support if installed) and start mainloop."""
+    """Enable Windows High-DPI awareness, create the root Tk window, and start mainloop."""
+    enable_windows_dpi_awareness()
     root = TkinterDnD.Tk() if HAS_DND and TkinterDnD is not None else tk.Tk()
     AdobeConnectConverterApp(root)
     root.mainloop()
