@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import main as app_main
-from ac_converter.ui.app import classify_target, load_batch_file, parse_dropped_paths
+from ac_converter.ui.app import classify_log_tag, classify_target, load_batch_file, parse_dropped_paths
 from scripts.build_exe import build_pyinstaller_command
 
 
@@ -70,6 +70,39 @@ class TestUIAndPackaging(unittest.TestCase):
         self.assertIn("sv_ttk", cmd)
         self.assertIn("--add-binary", cmd)
         self.assertEqual(cmd[-1], "main.py")
+
+
+
+    def test_classify_log_tag(self) -> None:
+        self.assertEqual(classify_log_tag("[+] Done!"), "ok")
+        self.assertEqual(classify_log_tag("[!] Error happened"), "err")
+        self.assertEqual(classify_log_tag("[-] Skipped silent file"), "warn")
+        self.assertEqual(classify_log_tag("[*] Downloading..."), "info")
+        self.assertEqual(classify_log_tag("=" * 40), "sep")
+        self.assertEqual(classify_log_tag("plain text"), "normal")
+
+
+
+    def test_persian_shaping_and_bidi_visual_order(self) -> None:
+        from ac_converter.bidi_ui import format_ui_text, reshape_persian_arabic
+
+        # Lam + Alef after Keheh in "کلاس" must produce Keheh-initial + Lam-Alef-final + Seen-isolated
+        shaped = reshape_persian_arabic("کلاس")
+        self.assertEqual(shaped, "\uFB90\uFEFC\uFEB1")
+
+        # RTL class name with "_12": "12_" moves to left, digits stay "12" (not "21")
+        vis = format_ui_text("کلاس اصول تصویرنگاری پزشکی_12", force=True)
+        self.assertTrue(vis.startswith("12_"))
+        self.assertIn("\uFEB1\uFEFC\uFB90", vis)  # reversed shaped "کلاس"
+
+        # Mixed LTR log line keeps English LTR order while shaping/reversing only the embedded Persian span
+        log_vis = format_ui_text("[+] Done! 'کلاس' created", force=True)
+        self.assertTrue(log_vis.startswith("[+] Done! '"))
+        self.assertTrue(log_vis.endswith("' created"))
+        self.assertIn("\uFEB1\uFEFC\uFB90", log_vis)
+
+        # Pure English text stays completely untouched
+        self.assertEqual(format_ui_text("Hello World 123", force=True), "Hello World 123")
 
 
 if __name__ == "__main__":
