@@ -1393,15 +1393,17 @@ def _download_data_stream_events(
                 continue
 
             # Continue across ~1-hour AMS 5 VOD buffer limits by issuing fresh play(start_ms)
-            # on the SAME connection (preserving the authenticated session/ticket).
+            # on the SAME connection (or reconnecting transparently if the socket dropped).
             dur_ms = float(state.get("duration_ms", 0.0) or 0.0)
             resume_tries = 0
+            resume_reconnects = 0
+            force_resume = False
             while (
                 not state.get("completed")
-                and dur_ms > 0.0
-                and max_local_ts < (dur_ms - 5000.0)
-                and resume_tries < 8
+                and resume_tries < 24
+                and (force_resume or (dur_ms > 0.0 and max_local_ts < (dur_ms - 5000.0)))
             ):
+                force_resume = False
                 resume_tries += 1
                 prev_max = max_local_ts
                 resume_at = float(max(0, prev_max - 1500))
@@ -1425,11 +1427,24 @@ def _download_data_stream_events(
                 except RTMPCancelledError:
                     raise
                 except Exception as res_err:
+                    if reconnect_fn and resume_reconnects < 3:
+                        resume_reconnects += 1
+                        if log_fn:
+                            log_fn(
+                                f"[-] Data stream '{cand_name}' interrupted ({res_err}); "
+                                f"reconnecting (#{resume_reconnects})..."
+                            )
+                        active_client.close()
+                        active_client = reconnect_fn()
+                        force_resume = True
+                        continue
                     if log_fn:
                         log_fn(f"[-] Resume chunk #{resume_tries + 1} interrupted ({res_err}); stopping resume.")
                     break
 
                 state = state2
+                if float(state.get("duration_ms", 0.0) or 0.0) > dur_ms:
+                    dur_ms = float(state["duration_ms"])
                 if max_local_ts <= prev_max + 500:
                     if log_fn:
                         log_fn(
@@ -1458,6 +1473,19 @@ def _download_data_stream_events(
     raise RTMPStreamNotFoundError(f"Could not read data stream ({last_err})")
 
 
+def _is_flv_video_keyframe(data: bytes) -> bool:
+    """Return True if `data` is a seekable FLV video keyframe (not an empty AVC sequence header)."""
+    if not data:
+        return False
+    frame_type = (data[0] >> 4) & 0x0F
+    if frame_type != 1:
+        return False
+    codec_id = data[0] & 0x0F
+    if codec_id == 7 and len(data) >= 2 and data[1] == 0:
+        return False
+    return True
+
+
 def _download_single_flv(
     client: RTMPClient,
     stream_prefix: str,
@@ -1466,12 +1494,15 @@ def _download_single_flv(
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int, float, float | None], None] | None = None,
     log_fn: Callable[[str], None] | None = None,
-) -> bool:
+    reconnect_fn: Callable[[], RTMPClient] | None = None,
+) -> tuple[bool, RTMPClient]:
     """
     Play a single audio/video stream over RTMP and save it as a standard .flv file.
-    Automatically continues across 1-hour AMS 5 caps via fresh play(start_ms) and raises
-    RTMPError if a stream stalls far short of its declared duration so the caller can reconnect.
+    Automatically continues across 1-hour AMS 5 caps via fresh `play(start_ms)`, preserves
+    pre-cut video GOP keyframes so resumed screenshare frames never corrupt, and resumes
+    in-place across up to 3 transient network reconnects without discarding partial progress.
     """
+    active_client = client
     raw_pref = stream_prefix[4:] if stream_prefix.startswith("flv:") else stream_prefix
     name_candidates = list(
         dict.fromkeys([
@@ -1487,21 +1518,52 @@ def _download_single_flv(
         try:
             with FLVWriter(dest_path) as writer:
                 max_written_ts = -1
+                reconnect_attempts = 0
 
                 def _make_media_cb(min_ts_cut: int):
+                    video_catchup: list[bytes] = []
+                    video_resynced = min_ts_cut < 0
+
                     def _on_media(mtype: int, ts: int, data: bytes) -> None:
-                        nonlocal max_written_ts
-                        if min_ts_cut >= 0:
-                            # Skip duplicate AAC/AVC sequence headers and already-written frames
-                            if mtype == 8 and len(data) >= 2 and (data[0] >> 4) == 10 and data[1] == 0:
-                                return
-                            if mtype == 9 and len(data) >= 2 and (data[0] & 0x0F) == 7 and data[1] == 0:
-                                return
-                            if ts <= min_ts_cut:
-                                return
-                        if ts > max_written_ts:
-                            max_written_ts = ts
-                        writer.write_tag(mtype, ts, data)
+                        nonlocal max_written_ts, video_resynced
+                        if mtype == 8:
+                            if min_ts_cut >= 0:
+                                if len(data) >= 2 and (data[0] >> 4) == 10 and data[1] == 0:
+                                    return
+                                if ts <= min_ts_cut:
+                                    return
+                            if ts > max_written_ts:
+                                max_written_ts = ts
+                            writer.write_tag(8, ts, data)
+                            return
+
+                        if mtype == 9:
+                            if min_ts_cut >= 0:
+                                if len(data) >= 2 and (data[0] & 0x0F) == 7 and data[1] == 0:
+                                    return
+                                if ts <= min_ts_cut:
+                                    # Buffer the latest pre-cut keyframe + its catch-up deltas so
+                                    # post-cut interframes decode against an intact reference frame.
+                                    if _is_flv_video_keyframe(data):
+                                        video_catchup.clear()
+                                        video_catchup.append(data)
+                                    elif video_catchup and len(video_catchup) < 64:
+                                        video_catchup.append(data)
+                                    return
+
+                                if not video_resynced:
+                                    video_resynced = True
+                                    if _is_flv_video_keyframe(data):
+                                        video_catchup.clear()
+                                    elif video_catchup:
+                                        for pkt in video_catchup:
+                                            writer.write_tag(9, min_ts_cut, pkt)
+                                        video_catchup.clear()
+
+                            if ts > max_written_ts:
+                                max_written_ts = ts
+                            writer.write_tag(9, ts, data)
+
                     return _on_media
 
                 def _make_data_cb(is_resume: bool):
@@ -1512,27 +1574,54 @@ def _download_single_flv(
                     return _on_data
 
                 state: dict[str, Any] = {}
-                _play_stream_to_handler(
-                    client,
-                    cand,
-                    on_media_packet=_make_media_cb(-1),
-                    on_data_packet=_make_data_cb(False),
-                    cancel_event=cancel_event,
-                    progress_cb=progress_cb,
-                    log_fn=log_fn,
-                    start_ms=0.0,
-                    state_out=state,
-                )
+                force_resume_after_drop = False
+
+                while True:
+                    try:
+                        _play_stream_to_handler(
+                            active_client,
+                            cand,
+                            on_media_packet=_make_media_cb(-1),
+                            on_data_packet=_make_data_cb(False),
+                            cancel_event=cancel_event,
+                            progress_cb=progress_cb,
+                            log_fn=log_fn,
+                            start_ms=0.0,
+                            state_out=state,
+                        )
+                        break
+                    except (RTMPCancelledError, RTMPStreamNotFoundError):
+                        raise
+                    except Exception as init_err:
+                        if reconnect_fn and reconnect_attempts < 3:
+                            reconnect_attempts += 1
+                            if log_fn:
+                                log_fn(
+                                    f"[-] Stream '{stem}' interrupted ({init_err}); "
+                                    f"reconnecting (#{reconnect_attempts}/3)..."
+                                )
+                            active_client.close()
+                            active_client = reconnect_fn()
+                            if max_written_ts >= 0:
+                                # Keep already-written packets and continue in the resume loop!
+                                force_resume_after_drop = True
+                                break
+                            continue
+                        raise
 
                 dur_ms = float(state.get("duration_ms", 0.0) or 0.0)
                 resume_tries = 0
                 while (
                     not state.get("completed")
-                    and dur_ms > 0.0
                     and max_written_ts >= 0
-                    and max_written_ts < (dur_ms - 5000.0)
-                    and resume_tries < 6
+                    and resume_tries < 24
+                    and (
+                        force_resume_after_drop
+                        or (dur_ms > 0.0 and max_written_ts < (dur_ms - 5000.0))
+                    )
                 ):
+                    was_drop_resume = force_resume_after_drop
+                    force_resume_after_drop = False
                     resume_tries += 1
                     prev_max = max_written_ts
                     resume_at = float(max(0, prev_max - 500))
@@ -1542,19 +1631,38 @@ def _download_single_flv(
                             f"/ {dur_ms / 1000:.1f}s (chunk #{resume_tries + 1})..."
                         )
                     state2: dict[str, Any] = {}
-                    _play_stream_to_handler(
-                        client,
-                        cand,
-                        on_media_packet=_make_media_cb(prev_max),
-                        on_data_packet=_make_data_cb(True),
-                        cancel_event=cancel_event,
-                        progress_cb=progress_cb,
-                        log_fn=log_fn,
-                        start_ms=resume_at,
-                        state_out=state2,
-                    )
+                    try:
+                        _play_stream_to_handler(
+                            active_client,
+                            cand,
+                            on_media_packet=_make_media_cb(prev_max),
+                            on_data_packet=_make_data_cb(True),
+                            cancel_event=cancel_event,
+                            progress_cb=progress_cb,
+                            log_fn=log_fn,
+                            start_ms=resume_at,
+                            state_out=state2,
+                        )
+                    except (RTMPCancelledError, RTMPStreamNotFoundError):
+                        raise
+                    except Exception as res_err:
+                        if reconnect_fn and reconnect_attempts < 3:
+                            reconnect_attempts += 1
+                            if log_fn:
+                                log_fn(
+                                    f"[-] Stream '{stem}' interrupted at {max_written_ts / 1000:.1f}s "
+                                    f"({res_err}); reconnecting (#{reconnect_attempts}/3)..."
+                                )
+                            active_client.close()
+                            active_client = reconnect_fn()
+                            force_resume_after_drop = True
+                            continue
+                        raise
+
                     state = state2
-                    if max_written_ts <= prev_max + 200:
+                    if float(state.get("duration_ms", 0.0) or 0.0) > dur_ms:
+                        dur_ms = float(state["duration_ms"])
+                    if max_written_ts <= prev_max + 200 and not was_drop_resume:
                         break
 
                 incomplete_media = (
@@ -1569,7 +1677,7 @@ def _download_single_flv(
                 )
 
             if os.path.exists(dest_path) and os.path.getsize(dest_path) > 13:
-                return True
+                return True, active_client
         except RTMPStreamNotFoundError as e:
             last_err = e
             if os.path.exists(dest_path):
@@ -1588,7 +1696,7 @@ def _download_single_flv(
 
     if last_err:
         raise last_err
-    return False
+    return False, active_client
 
 
 def _write_compat_mainstream_xml(events: list[dict[str, Any]], xml_path: str) -> None:
@@ -1789,8 +1897,8 @@ def download_recording_via_rtmps(
             if cancel_event and cancel_event.is_set():
                 raise RTMPCancelledError("Cancelled by user.")
 
-            base_lower = pod.file_name.lower()
-            base_orig = pod.file_name
+            base_lower = os.path.basename(pod.file_name.lower())
+            base_orig = os.path.basename(pod.file_name)
             pod_cands = list(
                 dict.fromkeys([
                     (f"{resolved_prefix}{base_lower}", resolved_prefix),
@@ -1830,8 +1938,9 @@ def download_recording_via_rtmps(
             if cancel_event and cancel_event.is_set():
                 raise RTMPCancelledError("Cancelled by user.")
 
-            dest_flv = os.path.join(work_dir, f"{mstream.stem}.flv")
-            log_fn(f"[*] Downloading stream [{idx}/{total_media}]: {mstream.stem}.flv")
+            safe_stem = os.path.basename(mstream.stem)
+            dest_flv = os.path.join(work_dir, f"{safe_stem}.flv")
+            log_fn(f"[*] Downloading stream [{idx}/{total_media}]: {safe_stem}.flv")
 
             base_pct = 15.0 + ((idx - 1) / max(1, total_media)) * 80.0
             span_pct = 80.0 / max(1, total_media)
@@ -1844,36 +1953,24 @@ def download_recording_via_rtmps(
                         if stream_pct is not None
                         else base_pct
                     )
-                    status_fn(f"RTMPS [{idx}/{total_media}] {mstream.stem}: {mb:.1f} MB", overall)
+                    status_fn(f"RTMPS [{idx}/{total_media}] {safe_stem}: {mb:.1f} MB", overall)
 
             try:
-                ok = _download_single_flv(
+                ok, client = _download_single_flv(
                     client,
                     resolved_prefix,
-                    mstream.stem,
+                    safe_stem,
                     dest_flv,
                     cancel_event=cancel_event,
                     progress_cb=_on_prog,
                     log_fn=log_fn,
+                    reconnect_fn=_reconnect_with_fresh_ticket,
                 )
             except RTMPStreamNotFoundError as e:
-                log_fn(f"[-] Stream {mstream.stem} not found ({e}); skipped.")
+                log_fn(f"[-] Stream {safe_stem} not found ({e}); skipped.")
                 continue
             except RTMPCancelledError:
                 raise
-            except Exception as e:
-                log_fn(f"[-] Stream {mstream.stem} interrupted ({e}); reconnecting with fresh ticket...")
-                client.close()
-                client = _reconnect_with_fresh_ticket()
-                ok = _download_single_flv(
-                    client,
-                    resolved_prefix,
-                    mstream.stem,
-                    dest_flv,
-                    cancel_event=cancel_event,
-                    progress_cb=_on_prog,
-                    log_fn=log_fn,
-                )
 
             if ok:
                 mstream.filepath = dest_flv

@@ -335,6 +335,38 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
                 self.assertEqual(f1.read(), fake_pptx_1)
                 self.assertEqual(f2.read(), fake_pptx_2)
 
+    def test_bounded_lru_slide_cache_renders_past_capacity_cleanly(self) -> None:
+        from ac_converter.slide_renderer import MAX_BASE_PAGE_CACHE
+
+        with tempfile.TemporaryDirectory() as td:
+            total_pages = MAX_BASE_PAGE_CACHE + 6
+            pages = [Image.new("RGB", (320, 180), (i * 5 % 255, 100, 180)) for i in range(total_pages)]
+            pdf_path = os.path.join(td, "big.pdf")
+            try:
+                pages[0].save(pdf_path, "PDF", save_all=True, append_images=pages[1:])
+            finally:
+                for p in pages:
+                    p.close()
+
+            # Access all pages + revisit page 0 (evicted earlier) with whiteboard stroke
+            segs = [
+                SlideSegment(start_ms=i * 1000, end_ms=(i + 1) * 1000, ct_id="1", page_index=i)
+                for i in range(total_pages)
+            ]
+            segs.append(
+                SlideSegment(
+                    start_ms=total_pages * 1000,
+                    end_ms=(total_pages + 1) * 1000,
+                    ct_id="1",
+                    page_index=0,
+                    wb_shapes=[{"type": "rect", "x": 10, "y": 10, "width": 50, "height": 50, "strokeCol": 255}],
+                    wb_native_size=(320.0, 180.0),
+                )
+            )
+            concat = render_slide_timeline(segs, FetchedAssets(pdf_paths={"1": pdf_path}), td, width=320, height=180)
+            self.assertIsNotNone(concat)
+            self.assertTrue(all(os.path.exists(s.image_path) for s in segs))
+
 
 if __name__ == "__main__":
     unittest.main()

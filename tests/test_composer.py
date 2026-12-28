@@ -1,14 +1,21 @@
 """Unit tests for FFmpeg command generation, slide+screenshare layering, and progress parsing."""
 
 import io
+import math
 import os
+import shutil
+import struct
 import tempfile
 import threading
 import unittest
+import wave
 from unittest.mock import patch
 
-from ac_converter.composer import build_ffmpeg_command, format_sec, render_session
+from PIL import Image
+
+from ac_converter.composer import _pack_audio_tracks, build_ffmpeg_command, format_sec, probe_media, render_session
 from ac_converter.models import SessionTimeline, SlideSegment, TimelineClip
+from ac_converter.slide_renderer import write_ffmpeg_concat_file
 
 
 class _FakeProcess:
@@ -76,19 +83,42 @@ class TestComposer(unittest.TestCase):
             self.assertIn("-f", cmd)
             self.assertIn("concat", cmd)
             self.assertIn(concat_p, cmd)
-            # Audio adelay + amix
-            self.assertIn("adelay=5000:all=1", fc)
-            self.assertIn("adelay=70000:all=1", fc)
-            self.assertIn("amix=inputs=3", fc)
+            # Low-RAM sequential audio concat (no multi-GB adelay!)
+            self.assertNotIn("adelay=", fc)
+            self.assertIn("anullsrc=r=44100:cl=mono:d=5.000", fc)
+            self.assertIn("anullsrc=r=44100:cl=mono:d=10.000", fc)
+            self.assertIn("concat=n=5:v=0:a=1[out_a]", fc)
+            self.assertNotIn("amix=", fc)
             # Slide base overlaid onto bg_black with eof_action=repeat
             self.assertIn("[bg_black][slides_v]overlay=eof_action=repeat:shortest=0[bg0]", fc)
-            # Screenshare overlaid on top of slides [bg0] -> [bg1]
+            # Screenshare normalizes PTS & FPS before Lanczos scaling, overlaid on top of slides
+            self.assertIn("[3:v]setpts=PTS-STARTPTS,fps=6,scale=1920:1080", fc)
             self.assertIn("enable='between(t,20.00,45.00)'[bg1]", fc)
             self.assertIn("[bg1]", cmd)
+            self.assertIn("veryfast", cmd)
             self.assertIn("+faststart", cmd)
             self.assertIn("trim=duration=120.00[slides_v]", fc)
             self.assertIn("-t", cmd)
             self.assertIn("120.00", cmd)
+
+    def test_overlapping_audio_clips_pack_into_minimal_concurrent_tracks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clips = [
+                TimelineClip("cameraVoip_0_1", "/a/1.flv", "cameraVoip", 0, 10000, 10.0),
+                TimelineClip("cameraVoip_0_2", "/a/2.flv", "cameraVoip", 15000, 25000, 10.0),
+                TimelineClip("cameraVoip_1_1", "/a/overlap.flv", "cameraVoip", 18000, 22000, 4.0),
+                TimelineClip("cameraVoip_0_3", "/a/3.flv", "cameraVoip", 30000, 40000, 10.0),
+            ]
+            tracks = _pack_audio_tracks(clips, 40.0)
+            # 3 sequential clips fit in Track 0; only the 1 overlapping clip opens Track 1
+            self.assertEqual(len(tracks), 2)
+            self.assertEqual([c.stem for _, c, _, _ in tracks[0]], ["cameraVoip_0_1", "cameraVoip_0_2", "cameraVoip_0_3"])
+            self.assertEqual([c.stem for _, c, _, _ in tracks[1]], ["cameraVoip_1_1"])
+
+            tl = SessionTimeline(total_duration_ms=40000, audio_clips=clips)
+            _cmd, fc, _dur = build_ffmpeg_command(tl, os.path.join(td, "out.mp3"), td, output_format="mp3", ffmpeg_path="ffmpeg")
+            self.assertNotIn("adelay=", fc)
+            self.assertIn("[atrk_0][atrk_1]amix=inputs=2:", fc)
 
     def test_build_mp3_audio_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -162,6 +192,77 @@ class TestComposer(unittest.TestCase):
                 ffmpeg_path="ffmpeg",
             )
             self.assertFalse(ok)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg binary not installed")
+    def test_real_ffmpeg_renders_multitrack_mp4_and_mp3(self) -> None:
+        def _write_tone_wav(path: str, freq_hz: float, dur_s: float, sr: int = 22050) -> None:
+            n = int(sr * dur_s)
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                samples = [
+                    int(12000 * math.sin(2.0 * math.pi * freq_hz * (i / sr)))
+                    for i in range(n)
+                ]
+                wf.writeframes(struct.pack(f"<{n}h", *samples))
+
+        with tempfile.TemporaryDirectory() as td:
+            w1 = os.path.join(td, "a1.wav")
+            w2 = os.path.join(td, "a2.wav")
+            w_ov = os.path.join(td, "aov.wav")
+            _write_tone_wav(w1, 440.0, 0.8)
+            _write_tone_wav(w2, 660.0, 0.8)
+            _write_tone_wav(w_ov, 550.0, 0.5)
+
+            s_img = os.path.join(td, "slide0.png")
+            Image.new("RGB", (320, 180), (30, 80, 160)).save(s_img)
+            segs = [SlideSegment(start_ms=0, end_ms=2500, ct_id="1", page_index=0, image_path=s_img)]
+            concat_txt = write_ffmpeg_concat_file(segs, os.path.join(td, "slides_concat.txt"))
+
+            tl = SessionTimeline(
+                total_duration_ms=2500,
+                audio_clips=[
+                    TimelineClip("c1", w1, "cameraVoip", 200, 1000, 0.8),
+                    TimelineClip("c2", w2, "cameraVoip", 1400, 2200, 0.8),
+                    TimelineClip("cov", w_ov, "cameraVoip", 1500, 2000, 0.5),
+                ],
+                slide_segments=segs,
+            )
+
+            out_mp4 = os.path.join(td, "real_out.mp4")
+            self.assertTrue(
+                render_session(
+                    tl,
+                    out_mp4,
+                    td,
+                    output_format="mp4",
+                    width=320,
+                    height=180,
+                    fps=6,
+                    slides_concat_path=concat_txt,
+                    log_fn=lambda _m: None,
+                )
+            )
+            has_a, has_v, dur_mp4 = probe_media(out_mp4)
+            self.assertTrue(has_a)
+            self.assertTrue(has_v)
+            self.assertAlmostEqual(dur_mp4, 2.5, delta=0.35)
+
+            out_mp3 = os.path.join(td, "real_out.mp3")
+            self.assertTrue(
+                render_session(
+                    tl,
+                    out_mp3,
+                    td,
+                    output_format="mp3",
+                    log_fn=lambda _m: None,
+                )
+            )
+            has_a3, has_v3, dur_mp3 = probe_media(out_mp3)
+            self.assertTrue(has_a3)
+            self.assertFalse(has_v3)
+            self.assertAlmostEqual(dur_mp3, 2.5, delta=0.35)
 
 
 if __name__ == "__main__":

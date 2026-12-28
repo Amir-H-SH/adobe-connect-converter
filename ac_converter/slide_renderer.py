@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import math
@@ -22,6 +23,7 @@ except ImportError:
 from .models import FetchedAssets, PresenterSlideAsset, SlideSegment
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
+MAX_BASE_PAGE_CACHE = 24
 
 
 class SlideRenderCancelledError(Exception):
@@ -408,17 +410,32 @@ def render_slide_timeline(
         Image.new("RGB", (width, height), (0, 0, 0)).save(blank_path, format="PNG")
 
     open_pdf_docs: dict[str, object] = {}
-    # Cache rendered base pages in RAM: (ct_id, page_idx, rot) -> (PIL.Image, content_box, native_page_size)
-    base_page_cache: dict[tuple[str, int, int], tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]]] = {}
+    # Bounded LRU RAM cache of rendered base pages: (ct_id, page_idx, rot) -> (PIL.Image, content_box, native_page_size)
+    base_page_cache: OrderedDict[
+        tuple[str, int, int], tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]]
+    ] = OrderedDict()
     # Cache final saved PNG paths (including whiteboard hash)
     png_cache: dict[tuple[str, int, int, str], str] = {}
     rendered_count = 0
+
+    def _put_base_cache(
+        bkey: tuple[str, int, int],
+        val: tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]],
+    ) -> None:
+        while len(base_page_cache) >= MAX_BASE_PAGE_CACHE:
+            _old_key, (old_img, _old_box, _old_nat) = base_page_cache.popitem(last=False)
+            try:
+                old_img.close()
+            except Exception:
+                pass
+        base_page_cache[bkey] = val
 
     def _get_base_page(
         ct_id: str, page_index: int, rot: int
     ) -> tuple[Image.Image, tuple[int, int, int, int], tuple[float, float]] | None:
         bkey = (ct_id, page_index, rot)
         if bkey in base_page_cache:
+            base_page_cache.move_to_end(bkey)
             return base_page_cache[bkey]
 
         # Case 1: PDF presentation
@@ -432,7 +449,7 @@ def render_slide_timeline(
                 doc = pdfium.PdfDocument(fetched_assets.pdf_paths[ct_id])
                 open_pdf_docs[ct_id] = doc
             res = render_pdf_page_from_doc_with_meta(doc, page_index, width, height, rotation=rot)
-            base_page_cache[bkey] = res
+            _put_base_cache(bkey, res)
             return res
 
         # Case 2: PowerPoint producer-hybrid presentation
@@ -443,7 +460,7 @@ def render_slide_timeline(
                 nearest_idx = min(ppt_map.keys(), key=lambda k: abs(k - page_index))
                 slide_asset = ppt_map[nearest_idx]
             res = render_presenter_slide_with_meta(slide_asset, width, height)
-            base_page_cache[bkey] = res
+            _put_base_cache(bkey, res)
             return res
 
         return None

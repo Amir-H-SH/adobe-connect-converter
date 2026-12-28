@@ -245,6 +245,67 @@ class TestTimeline(unittest.TestCase):
             ])
             self.assertEqual(tl.slide_segments[2].wb_native_size, (792.0, 612.0))
 
+    def test_late_start_preroll_compaction_and_secondary_share_pod_gap_fill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "cameraVoip_0_1.flv"), "wb") as f:
+                f.write(b"FLV" + b"\x00" * 2048)
+
+            # Room opened 20 minutes early; actual class runs 1200s -> 1240s (40s active).
+            # Pod A shows ctID=5 during 1200s..1220s then stops sharing (-1);
+            # Pod B shows ctID=6 during 1220s..1240s.
+            ft_a = os.path.join(td, "ftcontent1.json")
+            with open(ft_a, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time_ms": 0, "values": ["onMetaData", {"duration": 40.0}]},
+                        {"time_ms": 0, "values": ["playEvent", {"time": 1200000.0}, "__registerSo__", [{"soEventName": "setContentSo", "soName": "presenters/all/20_Content"}]]},
+                        {"time_ms": 0, "values": ["playEvent", {"time": 1200000.0}, "setContentSo", [{"name": "ctID", "newValue": 5.0}]]},
+                        {"time_ms": 20000, "values": ["playEvent", {"time": 1220000.0}, "setContentSo", [{"name": "ctID", "newValue": -1.0}]]},
+                        {"time_ms": 40000, "values": ["playEvent", "__stop__"]},
+                    ],
+                    f,
+                )
+
+            ft_b = os.path.join(td, "ftcontent2.json")
+            with open(ft_b, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time_ms": 0, "values": ["onMetaData", {"duration": 40.0}]},
+                        {"time_ms": 0, "values": ["playEvent", {"time": 1200000.0}, "__registerSo__", [{"soEventName": "setContentSo", "soName": "presenters/all/99_Content"}]]},
+                        {"time_ms": 20000, "values": ["playEvent", {"time": 1220000.0}, "setContentSo", [{"name": "ctID", "newValue": 6.0}]]},
+                        {"time_ms": 40000, "values": ["playEvent", "__stop__"]},
+                    ],
+                    f,
+                )
+
+            with open(os.path.join(td, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "media_streams": [
+                            {"stem": "cameraVoip_0_1", "stream_type": "cameraVoip", "start_ms": 1200000, "end_ms": 1240000},
+                        ],
+                        "pod_streams": [
+                            {"file_name": "FtContent1", "pod_type": "FtContent", "events_path": ft_a},
+                            {"file_name": "FtContent2", "pod_type": "FtContent", "events_path": ft_b},
+                        ],
+                        "contents": {
+                            "5": {"ct_id": "5", "name": "part1.pdf", "content_type": "pdf2swf"},
+                            "6": {"ct_id": "6", "name": "part2.pdf", "content_type": "pdf2swf"},
+                        },
+                    },
+                    f,
+                )
+
+            tl = build_session_timeline(td, probe_fn=lambda _p: (True, False, 40.0))
+            # 20-minute empty pre-roll stripped -> exact 40s active duration!
+            self.assertEqual(tl.total_duration_ms, 40000)
+            self.assertEqual(tl.audio_clips[0].start_ms, 0)
+            # Both Pod A (0..20s -> ctID=5) and Pod B (20..40s -> ctID=6) preserved!
+            self.assertEqual(
+                [(s.start_ms, s.end_ms, s.ct_id) for s in tl.slide_segments],
+                [(0, 20000, "5"), (20000, 40000, "6")],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

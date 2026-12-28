@@ -122,7 +122,9 @@ class TimeCompactor:
 
     @property
     def is_compacted(self) -> bool:
-        return len(self.epochs) >= 2
+        return len(self.epochs) >= 2 or (
+            len(self.epochs) == 1 and self.epochs[0][0] > 5000
+        )
 
     def map_ms(self, raw_ms: int) -> int:
         if not self.epochs:
@@ -488,6 +490,56 @@ def parse_pod_slide_events(
     return segments, effective_end_ms
 
 
+def _fill_blank_slide_gaps(
+    primary: list[SlideSegment],
+    secondary: list[SlideSegment],
+) -> list[SlideSegment]:
+    """
+    Fill blank (`ct_id == ""`) intervals in `primary` using active (`ct_id != ""`)
+    slide segments from a secondary Share pod (e.g. when the host switches Share pods).
+    """
+    if not primary:
+        return list(secondary)
+    active_sec = [s for s in secondary if s.ct_id and s.end_ms > s.start_ms]
+    if not active_sec:
+        return primary
+
+    merged: list[SlideSegment] = []
+    for seg in primary:
+        if seg.ct_id or seg.end_ms <= seg.start_ms:
+            merged.append(seg)
+            continue
+
+        cursor = seg.start_ms
+        for sec in active_sec:
+            if sec.end_ms <= cursor:
+                continue
+            if sec.start_ms >= seg.end_ms:
+                break
+            ov_s = max(cursor, sec.start_ms)
+            ov_e = min(seg.end_ms, sec.end_ms)
+            if ov_s > cursor:
+                merged.append(SlideSegment(start_ms=cursor, end_ms=ov_s, ct_id=""))
+            if ov_e > ov_s:
+                merged.append(
+                    SlideSegment(
+                        start_ms=ov_s,
+                        end_ms=ov_e,
+                        ct_id=sec.ct_id,
+                        page_index=sec.page_index,
+                        rotation=sec.rotation,
+                        title=sec.title,
+                        wb_shapes=copy.deepcopy(sec.wb_shapes),
+                        wb_native_size=sec.wb_native_size,
+                    )
+                )
+                cursor = ov_e
+        if cursor < seg.end_ms:
+            merged.append(SlideSegment(start_ms=cursor, end_ms=seg.end_ms, ct_id=""))
+
+    return merged
+
+
 def _parse_legacy_mainstream_xml(
     xml_path: str, file_stems: list[str]
 ) -> tuple[dict[str, tuple[int, int | None]], int]:
@@ -668,19 +720,19 @@ def build_session_timeline(
         pod_key, ep_s, ep_e, norm_evs = _normalize_pod_stream(raw_pod_events)
         pod_groups.setdefault(pod_key, []).append((ep_s, ep_e, norm_evs))
 
-    # Pick the richest Share pod group (merging all its Pause/Resume epochs chronologically)
-    best_group_entries: list[tuple[int, int, list[dict[str, Any]]]] = []
-    best_group_score = -1
-    for entries in pod_groups.values():
-        score = sum(len(evs) for _, _, evs in entries)
-        if score > best_group_score:
-            best_group_score = score
-            best_group_entries = entries
+    # Rank Share pod groups by total event richness (merging each pod's Pause/Resume epochs chronologically)
+    ranked_groups = sorted(
+        pod_groups.values(),
+        key=lambda entries: sum(len(evs) for _, _, evs in entries),
+        reverse=True,
+    )
 
-    # Build Pause/Resume time compactor when multiple distinct pod epochs exist
+    # Build Pause/Resume (and late-start pre-roll) time compactor across all active pods & media clips
     compactor: TimeCompactor | None = None
-    if len(best_group_entries) >= 2:
-        active_intervals: list[tuple[int, int]] = [(s, e) for s, e, _ in best_group_entries]
+    if ranked_groups:
+        active_intervals: list[tuple[int, int]] = [
+            (s, e) for entries in ranked_groups for s, e, _ in entries
+        ]
         for clip in audio_clips + video_clips:
             c_end = clip.end_ms if clip.end_ms is not None else (clip.start_ms + int(round(clip.duration_s * 1000.0)))
             if c_end > clip.start_ms:
@@ -694,29 +746,36 @@ def build_session_timeline(
             removed_s = max(0.0, raw_span_s - comp_s)
             if log_fn:
                 log_fn(
-                    f"[*] Detected {len(compactor.epochs)} recording segments (Pause/Resume); "
-                    f"compacted {removed_s:.1f}s of pause gaps -> active duration {comp_s:.1f}s."
+                    f"[*] Detected {len(compactor.epochs)} recording segment(s); "
+                    f"compacted {removed_s:.1f}s of dead/pause gaps -> active duration {comp_s:.1f}s."
                 )
 
     best_slides: list[SlideSegment] = []
-    if best_group_entries:
-        merged_pod_events: list[dict[str, Any]] = []
-        for _ep_s, ep_e, evs in sorted(best_group_entries, key=lambda x: x[0]):
-            merged_pod_events.extend(evs)
-            if compactor is None:
-                max_ms = max(max_ms, ep_e)
+    if ranked_groups:
+        for grp_idx, grp_entries in enumerate(ranked_groups):
+            merged_pod_events: list[dict[str, Any]] = []
+            for _ep_s, ep_e, evs in sorted(grp_entries, key=lambda x: x[0]):
+                merged_pod_events.extend(evs)
+                if compactor is None:
+                    max_ms = max(max_ms, ep_e)
 
-        target_dur = compactor.total_ms if compactor is not None else max_ms
-        best_slides, parsed_end_ms = parse_pod_slide_events(
-            merged_pod_events,
-            contents=contents,
-            total_duration_ms=target_dur,
-            compactor=compactor,
-        )
+            target_dur = compactor.total_ms if compactor is not None else max_ms
+            grp_slides, parsed_end_ms = parse_pod_slide_events(
+                merged_pod_events,
+                contents=contents,
+                total_duration_ms=target_dur,
+                compactor=compactor,
+            )
+            if compactor is None:
+                max_ms = max(max_ms, parsed_end_ms)
+
+            if grp_idx == 0:
+                best_slides = grp_slides
+            elif grp_slides:
+                best_slides = _fill_blank_slide_gaps(best_slides, grp_slides)
+
         if compactor is not None:
             max_ms = compactor.total_ms
-        else:
-            max_ms = max(max_ms, parsed_end_ms)
 
     # Apply Pause/Resume compaction to audio and screenshare clip positions
     if compactor is not None:

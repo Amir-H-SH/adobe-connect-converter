@@ -9,7 +9,10 @@ import sys
 import threading
 from typing import Callable
 
-from .models import SessionTimeline
+from .models import SessionTimeline, TimelineClip
+
+AUDIO_SAMPLE_RATE = 44100
+_FFMPEG_MAJOR_CACHE: dict[str, int] = {}
 
 
 def get_resource_path(filename: str) -> str | None:
@@ -54,6 +57,73 @@ def format_sec(sec: float) -> str:
     """Format seconds as HH:MM:SS."""
     total = max(0, int(sec))
     return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+
+
+def _get_ffmpeg_major_version(ffmpeg_bin: str) -> int:
+    """Return cached FFmpeg major version (e.g. 6, 7, 8), or 0 if unknown."""
+    if ffmpeg_bin in _FFMPEG_MAJOR_CACHE:
+        return _FFMPEG_MAJOR_CACHE[ffmpeg_bin]
+    major = 0
+    try:
+        res = subprocess.run(
+            [ffmpeg_bin, "-version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5,
+            **get_subprocess_kwargs(),
+        )
+        m = re.search(r"ffmpeg version\s+(?:n|N-)?(\d+)\.", (res.stdout or "") + (res.stderr or ""))
+        if m:
+            major = int(m.group(1))
+    except Exception:
+        major = 0
+    _FFMPEG_MAJOR_CACHE[ffmpeg_bin] = major
+    return major
+
+
+def _pack_audio_tracks(
+    audio_clips: list[TimelineClip],
+    max_end_sec: float,
+) -> list[list[tuple[int, TimelineClip, float, float]]]:
+    """
+    Pack positioned audio clips into the minimum number of non-overlapping sequential
+    tracks using greedy interval scheduling. Avoids multi-gigabyte `adelay` RAM buffers
+    when a lecture contains dozens of sequential `cameraVoip` clips.
+    """
+    positioned: list[tuple[int, TimelineClip, float, float]] = []
+    for orig_idx, clip in enumerate(audio_clips):
+        start_s = max(0.0, clip.start_ms / 1000.0)
+        if start_s >= max_end_sec:
+            continue
+        if clip.end_ms is not None and clip.end_ms > clip.start_ms:
+            raw_end_s = clip.end_ms / 1000.0
+        elif clip.duration_s > 0:
+            raw_end_s = start_s + clip.duration_s
+        else:
+            raw_end_s = max_end_sec
+        end_s = min(max_end_sec, max(start_s + 0.02, raw_end_s))
+        positioned.append((orig_idx, clip, start_s, end_s))
+
+    positioned.sort(key=lambda item: (item[2], item[3], item[0]))
+
+    tracks: list[list[tuple[int, TimelineClip, float, float]]] = []
+    track_ends: list[float] = []
+    for entry in positioned:
+        _orig_idx, _clip, start_s, end_s = entry
+        placed = False
+        for t_idx, cur_end in enumerate(track_ends):
+            if cur_end <= start_s + 1e-4:
+                tracks[t_idx].append(entry)
+                track_ends[t_idx] = end_s
+                placed = True
+                break
+        if not placed:
+            tracks.append([entry])
+            track_ends.append(end_s)
+    return tracks
 
 
 def probe_media(filepath: str, ffmpeg_path: str | None = None) -> tuple[bool, bool, float]:
@@ -135,30 +205,65 @@ def build_ffmpeg_command(
     filter_chains: list[str] = []
     next_in_idx = 0
 
-    # --- Audio graph (shared between MP4 and MP3) ---
-    filter_chains.append(f"anullsrc=r=22050:cl=mono:d={max_end_sec:.2f}[a_base]")
-    audio_labels = ["[a_base]"]
-
-    for a_idx, clip in enumerate(timeline.audio_clips):
-        inputs.extend(["-i", clip.filepath])
-        in_i = next_in_idx
-        next_in_idx += 1
-
-        delay_ms = max(0, int(clip.start_ms))
-        delay_filter = f",adelay={delay_ms}:all=1" if delay_ms > 0 else ""
+    # --- Low-RAM Audio graph (track-packed sequential concat + optional concurrent amix) ---
+    audio_tracks = _pack_audio_tracks(timeline.audio_clips, max_end_sec)
+    if not audio_tracks:
         filter_chains.append(
-            f"[{in_i}:a]aformat=sample_fmts=fltp:sample_rates=22050:channel_layouts=mono"
-            f"{delay_filter}[a{a_idx}]"
+            f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=mono:d={max_end_sec:.3f},"
+            f"aformat=sample_fmts=fltp:sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono[out_a]"
         )
-        audio_labels.append(f"[a{a_idx}]")
-
-    if len(audio_labels) == 1:
-        filter_chains.append("[a_base]acopy[out_a]")
     else:
-        filter_chains.append(
-            f"{''.join(audio_labels)}amix=inputs={len(audio_labels)}:"
-            f"duration=first:dropout_transition=0:normalize=0[out_a]"
-        )
+        for t_idx, track in enumerate(audio_tracks):
+            cursor = 0.0
+            seg_labels: list[str] = []
+            for c_pos, (_orig_idx, clip, start_s, end_s) in enumerate(track):
+                inputs.extend(["-i", clip.filepath])
+                in_i = next_in_idx
+                next_in_idx += 1
+
+                eff_start = max(cursor, start_s)
+                gap = eff_start - cursor
+                if gap >= 0.005:
+                    gap_lbl = f"[agap_{t_idx}_{c_pos}]"
+                    filter_chains.append(
+                        f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=mono:d={gap:.3f},"
+                        f"aformat=sample_fmts=fltp:sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono{gap_lbl}"
+                    )
+                    seg_labels.append(gap_lbl)
+
+                slot_dur = max(0.02, end_s - eff_start)
+                clip_lbl = f"[aclip_{t_idx}_{c_pos}]"
+                filter_chains.append(
+                    f"[{in_i}:a]aformat=sample_fmts=fltp:sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono,"
+                    f"asetpts=PTS-STARTPTS,apad=whole_dur={slot_dur:.3f},"
+                    f"atrim=duration={slot_dur:.3f},asetpts=PTS-STARTPTS{clip_lbl}"
+                )
+                seg_labels.append(clip_lbl)
+                cursor = eff_start + slot_dur
+
+            if t_idx == 0 and (max_end_sec - cursor) >= 0.005:
+                tail_dur = max_end_sec - cursor
+                tail_lbl = f"[atail_{t_idx}]"
+                filter_chains.append(
+                    f"anullsrc=r={AUDIO_SAMPLE_RATE}:cl=mono:d={tail_dur:.3f},"
+                    f"aformat=sample_fmts=fltp:sample_rates={AUDIO_SAMPLE_RATE}:channel_layouts=mono{tail_lbl}"
+                )
+                seg_labels.append(tail_lbl)
+
+            out_trk_lbl = "[out_a]" if len(audio_tracks) == 1 else f"[atrk_{t_idx}]"
+            if len(seg_labels) == 1:
+                filter_chains.append(f"{seg_labels[0]}acopy{out_trk_lbl}")
+            else:
+                filter_chains.append(
+                    f"{''.join(seg_labels)}concat=n={len(seg_labels)}:v=0:a=1{out_trk_lbl}"
+                )
+
+        if len(audio_tracks) > 1:
+            trk_inputs = "".join(f"[atrk_{i}]" for i in range(len(audio_tracks)))
+            filter_chains.append(
+                f"{trk_inputs}amix=inputs={len(audio_tracks)}:"
+                f"duration=first:dropout_transition=0:normalize=0[out_a]"
+            )
 
     # --- Video graph (MP4 only) ---
     final_video_label = ""
@@ -200,9 +305,10 @@ def build_ffmpeg_command(
             )
 
             filter_chains.append(
-                f"[{in_i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"[{in_i}:v]setpts=PTS-STARTPTS,fps={fps},"
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,"
-                f"fps={fps},setpts=PTS-STARTPTS+{start_s:.2f}/TB[v{v_idx}]"
+                f"setpts=PTS+{start_s:.2f}/TB[v{v_idx}]"
             )
 
             if end_s > start_s:
@@ -217,19 +323,22 @@ def build_ffmpeg_command(
 
         final_video_label = f"[bg{len(timeline.video_clips)}]"
 
+    resolved_ffmpeg = ffmpeg_path or get_ffmpeg_path()
     filter_complex = ";".join(filter_chains)
     filter_script_path = os.path.join(work_dir, "filter_complex.txt")
     with open(filter_script_path, "w", encoding="utf-8") as f:
         f.write(filter_complex)
 
-    filter_args = (
-        ["-filter_complex", filter_complex]
-        if len(filter_complex) < 16000
-        else ["-filter_complex_script", filter_script_path]
-    )
+    use_script = len(filter_complex) >= 8000 or len(inputs) >= 60
+    if not use_script:
+        filter_args = ["-filter_complex", filter_complex]
+    elif _get_ffmpeg_major_version(resolved_ffmpeg) >= 7:
+        filter_args = ["-/filter_complex", filter_script_path]
+    else:
+        filter_args = ["-filter_complex_script", filter_script_path]
 
     base_cmd = [
-        ffmpeg_path or get_ffmpeg_path(),
+        resolved_ffmpeg,
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -252,9 +361,9 @@ def build_ffmpeg_command(
             "-ac",
             "1",
             "-ar",
-            "22050",
+            str(AUDIO_SAMPLE_RATE),
             "-b:a",
-            "96k",
+            "128k",
             "-t",
             f"{max_end_sec:.2f}",
             output_filepath,
@@ -269,11 +378,11 @@ def build_ffmpeg_command(
             "-c:v",
             "libx264",
             "-preset",
-            "ultrafast",
+            "veryfast",
             "-tune",
             "stillimage",
             "-crf",
-            "24",
+            "23",
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -285,9 +394,9 @@ def build_ffmpeg_command(
             "-ac",
             "1",
             "-ar",
-            "22050",
+            str(AUDIO_SAMPLE_RATE),
             "-b:a",
-            "64k",
+            "96k",
             "-t",
             f"{max_end_sec:.2f}",
             "-shortest",
@@ -405,6 +514,11 @@ def render_session(
         success = os.path.exists(output_filepath) and os.path.getsize(output_filepath) > 0
         return success
     finally:
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
         if on_proc_change:
             on_proc_change(None)
         if not success and os.path.exists(output_filepath):

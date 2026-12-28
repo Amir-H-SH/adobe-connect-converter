@@ -184,7 +184,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
             if os.path.isdir(item):
                 default_stem = os.path.basename(os.path.abspath(item)) or "session"
-                res = engine.process_work_dir(item, cfg, default_stem=default_stem)
+                res = engine.process_work_dir(
+                    item, cfg, default_stem=default_stem, preserve_source_dir=True
+                )
             elif os.path.isfile(item) and item.lower().endswith(".zip"):
                 res = engine.process_local_zip(item, cfg)
             else:

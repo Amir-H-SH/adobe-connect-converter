@@ -175,7 +175,7 @@ adobe-connect-converter/
 │   └── ui/app.py                  # Desktop GUI (Tkinter + sv_ttk + Drag & Drop + Win High-DPI)
 ├── .github/workflows/release.yml  # Automated CI tests & Windows EXE release builds
 ├── scripts/build_exe.py           # Standalone PyInstaller build script
-└── tests/                         # Unit & local-socket integration test suite (53 tests)
+└── tests/                         # Unit & local-socket integration test suite (60 tests)
 ```
 
 ---

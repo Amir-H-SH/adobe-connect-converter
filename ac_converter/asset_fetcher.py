@@ -622,25 +622,33 @@ def fetch_pdf_asset(
     export_dir: str | None = None,
     cancel_event: threading.Event | None = None,
     log_fn: Callable[[str], None] | None = None,
+    cache_assets_dir: str | None = None,
 ) -> str | None:
     """Download a PDF presentation asset and optionally copy it to export_dir."""
     os.makedirs(assets_dir, exist_ok=True)
     safe_ct = re.sub(r"[^A-Za-z0-9_.-]", "_", str(asset.ct_id))
     dest_path = os.path.join(assets_dir, f"ct_{safe_ct}.pdf")
 
-    if os.path.isfile(dest_path) and os.path.getsize(dest_path) > len(PDF_MAGIC):
-        try:
-            with open(dest_path, "rb") as existing_f:
-                if existing_f.read(len(PDF_MAGIC)) == PDF_MAGIC:
-                    asset.local_source_path = dest_path
-                    if export_dir:
-                        dst_exp = _unique_export_path(
-                            export_dir, asset.name, f"document_{safe_ct}", (".pdf",), ".pdf"
-                        )
-                        shutil.copy2(dest_path, dst_exp)
-                    return dest_path
-        except OSError:
-            pass
+    lookup_paths = [dest_path]
+    if cache_assets_dir:
+        cached_cand = os.path.join(cache_assets_dir, f"ct_{safe_ct}.pdf")
+        if cached_cand != dest_path:
+            lookup_paths.insert(0, cached_cand)
+
+    for existing_cand in lookup_paths:
+        if os.path.isfile(existing_cand) and os.path.getsize(existing_cand) > len(PDF_MAGIC):
+            try:
+                with open(existing_cand, "rb") as existing_f:
+                    if existing_f.read(len(PDF_MAGIC)) == PDF_MAGIC:
+                        asset.local_source_path = existing_cand
+                        if export_dir:
+                            dst_exp = _unique_export_path(
+                                export_dir, asset.name, f"document_{safe_ct}", (".pdf",), ".pdf"
+                            )
+                            shutil.copy2(existing_cand, dst_exp)
+                        return existing_cand
+            except OSError:
+                pass
 
     data = _download_binary_with_form_follow(
         build_pdf_candidate_urls(asset, meta),
@@ -806,6 +814,7 @@ def fetch_session_assets(
     export_dir: str | None = None,
     cancel_event: threading.Event | None = None,
     log_fn: Callable[[str], None] | None = None,
+    cache_assets_dir: str | None = None,
 ) -> FetchedAssets:
     """Download all PDF and PowerPoint assets needed for rendering the slide timeline."""
     assets_dir = os.path.join(work_dir, "assets")
@@ -829,6 +838,7 @@ def fetch_session_assets(
                 export_dir=export_dir,
                 cancel_event=cancel_event,
                 log_fn=log_fn,
+                cache_assets_dir=cache_assets_dir,
             )
             if pdf_path:
                 fetched.pdf_paths[ct_id] = pdf_path

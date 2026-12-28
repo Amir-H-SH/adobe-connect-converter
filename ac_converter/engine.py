@@ -89,6 +89,19 @@ def find_meeting_work_dir(extracted_root: str) -> str | None:
     return None
 
 
+def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: str) -> None:
+    """Extract a ZIP archive while blocking Zip Slip (`..` or absolute/drive-prefixed member paths)."""
+    base_real = os.path.realpath(dest_dir)
+    for member in zf.infolist():
+        norm_name = member.filename.replace("\\", "/")
+        if os.path.isabs(norm_name) or re.match(r"^[A-Za-z]:", norm_name):
+            raise zipfile.BadZipFile(f"Unsafe absolute path in ZIP archive: {member.filename!r}")
+        target_real = os.path.realpath(os.path.join(base_real, norm_name))
+        if target_real != base_real and not target_real.startswith(base_real + os.sep):
+            raise zipfile.BadZipFile(f"Unsafe path traversal in ZIP archive: {member.filename!r}")
+        zf.extract(member, base_real)
+
+
 _IGNORED_URL_SEGMENTS = {
     "output",
     "meeting.zip",
@@ -183,9 +196,15 @@ class ConversionEngine:
         config: JobConfig,
         meta: SessionMeta | None = None,
         default_stem: str = "session",
+        *,
+        preserve_source_dir: bool = False,
     ) -> JobResult:
         """
         Convert an already-downloaded/extracted meeting directory into MP4 or MP3.
+
+        When `preserve_source_dir=True` (user-supplied local folder), all intermediate files
+        (downloaded slide assets, rendered PNGs, concat manifests, filter scripts) are written
+        to an isolated OS temporary directory so `work_dir` remains untouched.
 
         Output placement:
           - If only the video/audio file is produced -> `<output_dir>/<stem>.<ext>`.
@@ -229,142 +248,153 @@ class ConversionEngine:
             self.log(f"[!] Error: {msg}")
             return JobResult(status="failed", message=msg)
 
+        owned_scratch_dir = tempfile.mkdtemp(prefix="ac_render_") if preserve_source_dir else None
+        scratch_dir = owned_scratch_dir or work_dir
+        stage_dir: str | None = None
         slides_concat_path: str | None = None
         staged_exports: list[str] = []
 
-        # Fetch and render presentation slides (PDF / PowerPoint) for MP4 mode.
-        # Stage exported original files inside work_dir first so failed/cancelled runs
-        # never leave orphan folders in the user's output directory.
-        if fmt == "mp4" and timeline.slide_segments and timeline.contents and meta is not None:
-            needed_by_ct: dict[str, set[int]] = {}
-            for seg in timeline.slide_segments:
-                if seg.ct_id:
-                    needed_by_ct.setdefault(seg.ct_id, set()).add(seg.page_index)
+        try:
+            # Fetch and render presentation slides (PDF / PowerPoint) for MP4 mode.
+            # Stage exported original files inside scratch_dir first so failed/cancelled runs
+            # never leave orphan folders in the user's output directory.
+            if fmt == "mp4" and timeline.slide_segments and timeline.contents and meta is not None:
+                needed_by_ct: dict[str, set[int]] = {}
+                for seg in timeline.slide_segments:
+                    if seg.ct_id:
+                        needed_by_ct.setdefault(seg.ct_id, set()).add(seg.page_index)
 
-            if needed_by_ct:
-                stage_dir = (
-                    os.path.join(work_dir, "_staged_exports")
-                    if config.export_slides
-                    else None
-                )
-                if stage_dir and os.path.exists(stage_dir):
-                    shutil.rmtree(stage_dir, ignore_errors=True)
-                try:
-                    self._set_status(f"Downloading slides: {stem}", 15.0)
-                    fetched = fetch_session_assets(
-                        timeline.contents,
-                        meta,
-                        work_dir,
-                        needed_pages_by_ct=needed_by_ct,
-                        export_dir=stage_dir,
-                        cancel_event=self.cancel_event,
-                        log_fn=self.log,
+                if needed_by_ct:
+                    stage_dir = (
+                        os.path.join(scratch_dir, "_staged_exports")
+                        if config.export_slides
+                        else None
                     )
-                    staged_exports = list(fetched.exported_files)
-
-                    if fetched.pdf_paths or fetched.presenter_slides:
-                        self._set_status(f"Rendering slides: {stem}", 30.0)
-                        slides_concat_path = render_slide_timeline(
-                            timeline.slide_segments,
-                            fetched,
-                            work_dir,
-                            width=config.width,
-                            height=config.height,
+                    if stage_dir and os.path.exists(stage_dir):
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                    source_assets_dir = os.path.join(work_dir, "assets")
+                    try:
+                        self._set_status(f"Downloading slides: {stem}", 15.0)
+                        fetched = fetch_session_assets(
+                            timeline.contents,
+                            meta,
+                            scratch_dir,
+                            needed_pages_by_ct=needed_by_ct,
+                            export_dir=stage_dir,
                             cancel_event=self.cancel_event,
                             log_fn=self.log,
+                            cache_assets_dir=source_assets_dir if os.path.isdir(source_assets_dir) else None,
                         )
-                    else:
-                        self.log("[-] No presentation assets could be downloaded; proceeding without slides.")
-                except (AssetFetchCancelledError, SlideRenderCancelledError):
-                    return JobResult(status="cancelled", message="Cancelled by user")
-                except Exception as e:
-                    self.log(f"[-] Slide preparation warning ({e}); proceeding without slides.")
+                        staged_exports = list(fetched.exported_files)
 
-        if self.cancel_event.is_set():
-            return JobResult(status="cancelled", message="Cancelled by user")
+                        if fetched.pdf_paths or fetched.presenter_slides:
+                            self._set_status(f"Rendering slides: {stem}", 30.0)
+                            slides_concat_path = render_slide_timeline(
+                                timeline.slide_segments,
+                                fetched,
+                                scratch_dir,
+                                width=config.width,
+                                height=config.height,
+                                cancel_event=self.cancel_event,
+                                log_fn=self.log,
+                            )
+                        else:
+                            self.log("[-] No presentation assets could be downloaded; proceeding without slides.")
+                    except (AssetFetchCancelledError, SlideRenderCancelledError):
+                        return JobResult(status="cancelled", message="Cancelled by user")
+                    except Exception as e:
+                        self.log(f"[-] Slide preparation warning ({e}); proceeding without slides.")
 
-        # Decide final placement: bundled folder `<output_dir>/<stem>/` if extra files exist,
-        # otherwise single file `<output_dir>/<stem>.<ext>`.
-        use_bundle_folder = bool(staged_exports)
-        bundle_dir = os.path.join(config.output_dir, stem)
-        created_bundle_dir = False
+            if self.cancel_event.is_set():
+                return JobResult(status="cancelled", message="Cancelled by user")
 
-        if use_bundle_folder:
-            created_bundle_dir = not os.path.exists(bundle_dir)
-            os.makedirs(bundle_dir, exist_ok=True)
-            output_path = os.path.join(bundle_dir, f"{stem}.{fmt}")
-        else:
-            output_path = os.path.join(config.output_dir, f"{stem}.{fmt}")
+            # Decide final placement: bundled folder `<output_dir>/<stem>/` if extra files exist,
+            # otherwise single file `<output_dir>/<stem>.<ext>`.
+            use_bundle_folder = bool(staged_exports)
+            bundle_dir = os.path.join(config.output_dir, stem)
+            created_bundle_dir = False
 
-        def _on_ffmpeg_progress(cur_sec: float, total_sec: float, pct: float) -> None:
-            if not self.cancel_event.is_set():
-                self._set_status(
-                    f"Rendering {stem}: {pct:.0f}% ({format_sec(cur_sec)} / {format_sec(total_sec)})",
-                    pct,
-                )
-
-        self._set_status(f"Rendering {stem}: 0%", 0.0)
-        try:
-            ok = render_session(
-                timeline=timeline,
-                output_filepath=output_path,
-                work_dir=work_dir,
-                output_format=fmt,
-                width=config.width,
-                height=config.height,
-                fps=config.fps,
-                slides_concat_path=slides_concat_path,
-                log_fn=self.log,
-                progress_fn=_on_ffmpeg_progress,
-                cancel_event=self.cancel_event,
-                on_proc_change=self._set_current_proc,
-            )
-        except Exception as e:
-            self.log(f"[!] Unexpected rendering error: {e}")
-            if created_bundle_dir and os.path.isdir(bundle_dir) and not os.listdir(bundle_dir):
-                shutil.rmtree(bundle_dir, ignore_errors=True)
-            return JobResult(status="failed", message=str(e))
-
-        if self.cancel_event.is_set():
-            if created_bundle_dir and os.path.isdir(bundle_dir) and not os.listdir(bundle_dir):
-                shutil.rmtree(bundle_dir, ignore_errors=True)
-            return JobResult(status="cancelled", message="Cancelled by user")
-
-        if ok:
-            final_exported: list[str] = []
             if use_bundle_folder:
-                for src_file in staged_exports:
-                    if not os.path.isfile(src_file):
-                        continue
-                    dst_file = os.path.join(bundle_dir, os.path.basename(src_file))
-                    if os.path.abspath(dst_file) == os.path.abspath(output_path):
-                        base_n, ext_n = os.path.splitext(os.path.basename(src_file))
-                        dst_file = os.path.join(bundle_dir, f"{base_n}_slide{ext_n}")
-                    shutil.copy2(src_file, dst_file)
-                    final_exported.append(dst_file)
-
-            size_mb = os.path.getsize(output_path) / (1024 * 1024)
-            if final_exported:
-                self.log(
-                    f"[+] Done! Saved '{os.path.basename(output_path)}' ({size_mb:.2f} MB) "
-                    f"and {len(final_exported)} slide file(s) inside '{stem}/'."
-                )
+                created_bundle_dir = not os.path.exists(bundle_dir)
+                os.makedirs(bundle_dir, exist_ok=True)
+                output_path = os.path.join(bundle_dir, f"{stem}.{fmt}")
             else:
-                self.log(f"[+] Done! '{os.path.basename(output_path)}' created ({size_mb:.2f} MB).")
-            return JobResult(
-                status="ok",
-                output_path=output_path,
-                exported_files=final_exported,
-                duration_s=timeline.total_duration_ms / 1000.0,
-            )
+                output_path = os.path.join(config.output_dir, f"{stem}.{fmt}")
 
-        if created_bundle_dir and os.path.isdir(bundle_dir) and not os.listdir(bundle_dir):
-            shutil.rmtree(bundle_dir, ignore_errors=True)
-        self.log(f"[!] Failed to create '{os.path.basename(output_path)}'.")
-        return JobResult(status="failed", message="FFmpeg rendering failed")
+            def _on_ffmpeg_progress(cur_sec: float, total_sec: float, pct: float) -> None:
+                if not self.cancel_event.is_set():
+                    self._set_status(
+                        f"Rendering {stem}: {pct:.0f}% ({format_sec(cur_sec)} / {format_sec(total_sec)})",
+                        pct,
+                    )
+
+            self._set_status(f"Rendering {stem}: 0%", 0.0)
+            try:
+                ok = render_session(
+                    timeline=timeline,
+                    output_filepath=output_path,
+                    work_dir=scratch_dir,
+                    output_format=fmt,
+                    width=config.width,
+                    height=config.height,
+                    fps=config.fps,
+                    slides_concat_path=slides_concat_path,
+                    log_fn=self.log,
+                    progress_fn=_on_ffmpeg_progress,
+                    cancel_event=self.cancel_event,
+                    on_proc_change=self._set_current_proc,
+                )
+            except Exception as e:
+                self.log(f"[!] Unexpected rendering error: {e}")
+                if created_bundle_dir and os.path.isdir(bundle_dir) and not os.listdir(bundle_dir):
+                    shutil.rmtree(bundle_dir, ignore_errors=True)
+                return JobResult(status="failed", message=str(e))
+
+            if self.cancel_event.is_set():
+                if created_bundle_dir and os.path.isdir(bundle_dir) and not os.listdir(bundle_dir):
+                    shutil.rmtree(bundle_dir, ignore_errors=True)
+                return JobResult(status="cancelled", message="Cancelled by user")
+
+            if ok:
+                final_exported: list[str] = []
+                if use_bundle_folder:
+                    for src_file in staged_exports:
+                        if not os.path.isfile(src_file):
+                            continue
+                        dst_file = os.path.join(bundle_dir, os.path.basename(src_file))
+                        if os.path.abspath(dst_file) == os.path.abspath(output_path):
+                            base_n, ext_n = os.path.splitext(os.path.basename(src_file))
+                            dst_file = os.path.join(bundle_dir, f"{base_n}_slide{ext_n}")
+                        shutil.copy2(src_file, dst_file)
+                        final_exported.append(dst_file)
+
+                size_mb = os.path.getsize(output_path) / (1024 * 1024)
+                if final_exported:
+                    self.log(
+                        f"[+] Done! Saved '{os.path.basename(output_path)}' ({size_mb:.2f} MB) "
+                        f"and {len(final_exported)} slide file(s) inside '{stem}/'."
+                    )
+                else:
+                    self.log(f"[+] Done! '{os.path.basename(output_path)}' created ({size_mb:.2f} MB).")
+                return JobResult(
+                    status="ok",
+                    output_path=output_path,
+                    exported_files=final_exported,
+                    duration_s=timeline.total_duration_ms / 1000.0,
+                )
+
+            if created_bundle_dir and os.path.isdir(bundle_dir) and not os.listdir(bundle_dir):
+                shutil.rmtree(bundle_dir, ignore_errors=True)
+            self.log(f"[!] Failed to create '{os.path.basename(output_path)}'.")
+            return JobResult(status="failed", message="FFmpeg rendering failed")
+        finally:
+            if owned_scratch_dir and os.path.exists(owned_scratch_dir):
+                shutil.rmtree(owned_scratch_dir, ignore_errors=True)
+            elif stage_dir and os.path.exists(stage_dir):
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
     def process_local_zip(self, zip_path: str, config: JobConfig) -> JobResult:
-        """Extract a local Adobe Connect ZIP archive and render it."""
+        """Extract a local Adobe Connect ZIP archive in OS temp storage and render it."""
         default_stem = os.path.splitext(os.path.basename(zip_path))[0]
         stem, fmt = self._resolve_output_stem(config, default_stem)
 
@@ -373,12 +403,12 @@ class ConversionEngine:
             self.log(f"[!] Output for '{stem}.{fmt}' already exists. Skipped.")
             return JobResult(status="skipped", output_path=existing, message="Already exists")
 
-        temp_extract_dir = tempfile.mkdtemp(prefix="ac_work_", dir=config.output_dir)
+        temp_extract_dir = tempfile.mkdtemp(prefix="ac_work_")
         try:
             self._set_status(f"Extracting: {stem}", 0.0)
             self.log(f"[*] Extracting ZIP archive: {os.path.basename(zip_path)}")
             with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(temp_extract_dir)
+                safe_extract_zip(zf, temp_extract_dir)
 
             if self.cancel_event.is_set():
                 return JobResult(status="cancelled", message="Cancelled by user")
@@ -451,9 +481,10 @@ class ConversionEngine:
         stem: str,
         session_token: str | None,
     ) -> JobResult:
-        """Download `meeting.zip` over HTTP(S), convert it, and manage cleanup/bundling."""
+        """Download `meeting.zip` into OS temp storage, convert it, and manage cleanup/bundling."""
         self.log(f"[*] Checking direct ZIP URL: {dl_url}")
-        zip_path = os.path.join(config.output_dir, f"{stem}.zip")
+        temp_zip_dir = tempfile.mkdtemp(prefix="ac_zip_")
+        zip_path = os.path.join(temp_zip_dir, f"{stem}.zip")
 
         def _on_zip_prog(done: int, total: int) -> None:
             mb_done = done / (1024 * 1024)
@@ -465,58 +496,47 @@ class ConversionEngine:
                 self._set_status(f"Downloading ZIP: {mb_done:.1f} MB", None)
 
         try:
-            self._set_status(f"Downloading ZIP: {stem}", 0.0)
-            download_zip_archive(
-                dl_url,
-                zip_path,
-                session_token=session_token,
-                cancel_event=self.cancel_event,
-                progress_cb=_on_zip_prog,
-                log_fn=self.log,
-            )
-            self.log("[+] ZIP download complete.")
-        except DownloadCancelledError:
-            if os.path.exists(zip_path):
-                try:
-                    os.remove(zip_path)
-                except OSError:
-                    pass
-            self.log(f"[-] Download cancelled for '{stem}'.")
-            return JobResult(status="cancelled", message="Cancelled by user")
-        except DownloadAccessError as e:
-            self.log(f"[!] {e}")
-            return JobResult(status="failed", message=str(e))
-        except Exception as e:
-            self.log(f"[!] ZIP download failed for '{stem}': {e}")
-            if os.path.exists(zip_path):
-                try:
-                    os.remove(zip_path)
-                except OSError:
-                    pass
-            return JobResult(status="failed", message=str(e))
+            try:
+                self._set_status(f"Downloading ZIP: {stem}", 0.0)
+                download_zip_archive(
+                    dl_url,
+                    zip_path,
+                    session_token=session_token,
+                    cancel_event=self.cancel_event,
+                    progress_cb=_on_zip_prog,
+                    log_fn=self.log,
+                )
+                self.log("[+] ZIP download complete.")
+            except DownloadCancelledError:
+                self.log(f"[-] Download cancelled for '{stem}'.")
+                return JobResult(status="cancelled", message="Cancelled by user")
+            except DownloadAccessError as e:
+                self.log(f"[!] {e}")
+                return JobResult(status="failed", message=str(e))
+            except Exception as e:
+                self.log(f"[!] ZIP download failed for '{stem}': {e}")
+                return JobResult(status="failed", message=str(e))
 
-        res = self.process_local_zip(zip_path, config)
-        if config.delete_zip:
-            if os.path.exists(zip_path):
-                try:
-                    os.remove(zip_path)
-                    self.log(f"[*] Deleted temporary archive '{os.path.basename(zip_path)}'.")
-                except OSError:
-                    pass
-        elif res.status == "ok" and os.path.exists(zip_path):
-            # User kept the downloaded ZIP alongside the output video -> bundle both in `<output_dir>/<stem>/`
-            bundle_dir = os.path.join(config.output_dir, stem)
-            os.makedirs(bundle_dir, exist_ok=True)
-            if os.path.dirname(os.path.abspath(res.output_path)) != os.path.abspath(bundle_dir):
-                new_vid_path = os.path.join(bundle_dir, os.path.basename(res.output_path))
-                shutil.move(res.output_path, new_vid_path)
-                res.output_path = new_vid_path
-            new_zip_path = os.path.join(bundle_dir, os.path.basename(zip_path))
-            shutil.move(zip_path, new_zip_path)
-            res.exported_files.append(new_zip_path)
-            self.log(f"[+] Bundled video and archive inside '{stem}/'.")
+            res = self.process_local_zip(zip_path, config)
+            if not config.delete_zip and res.status == "ok" and os.path.exists(zip_path):
+                # User kept the downloaded ZIP alongside the output video -> bundle both in `<output_dir>/<stem>/`
+                bundle_dir = os.path.join(config.output_dir, stem)
+                os.makedirs(bundle_dir, exist_ok=True)
+                if os.path.dirname(os.path.abspath(res.output_path)) != os.path.abspath(bundle_dir):
+                    new_vid_path = os.path.join(bundle_dir, os.path.basename(res.output_path))
+                    shutil.move(res.output_path, new_vid_path)
+                    res.output_path = new_vid_path
+                new_zip_path = os.path.join(bundle_dir, os.path.basename(zip_path))
+                shutil.move(zip_path, new_zip_path)
+                res.exported_files.append(new_zip_path)
+                self.log(f"[+] Bundled video and archive inside '{stem}/'.")
+            elif config.delete_zip and os.path.exists(zip_path):
+                self.log(f"[*] Deleted temporary archive '{os.path.basename(zip_path)}'.")
 
-        return res
+            return res
+        finally:
+            if os.path.exists(temp_zip_dir):
+                shutil.rmtree(temp_zip_dir, ignore_errors=True)
 
     def process_url(self, raw_url: str, config: JobConfig) -> JobResult:
         """
@@ -563,8 +583,8 @@ class ConversionEngine:
         if mode == "zip":
             return _remember_stem(self._run_zip_pipeline(dl_url, job_cfg, stem, session_token))
 
-        # Primary path for "auto" and "rtmps": RTMPS stream downloader
-        temp_rtmp_dir = tempfile.mkdtemp(prefix="ac_rtmp_", dir=job_cfg.output_dir)
+        # Primary path for "auto" and "rtmps": RTMPS stream downloader in OS temp storage
+        temp_rtmp_dir = tempfile.mkdtemp(prefix="ac_rtmp_")
         rtmp_err: Exception | None = None
         try:
             dl_result, rtmp_err = self._download_rtmps_to_dir(

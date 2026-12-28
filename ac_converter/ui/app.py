@@ -1256,7 +1256,12 @@ class AdobeConnectConverterApp:
                 )
 
                 if item.kind == "dir":
-                    res = engine.process_work_dir(item.source, cfg, default_stem=effective_name)
+                    res = engine.process_work_dir(
+                        item.source,
+                        cfg,
+                        default_stem=effective_name,
+                        preserve_source_dir=True,
+                    )
                 elif item.kind == "zip":
                     res = engine.process_local_zip(item.source, cfg)
                 else:

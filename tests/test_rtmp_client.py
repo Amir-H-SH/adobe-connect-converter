@@ -621,6 +621,162 @@ class TestRTMPClient(unittest.TestCase):
             cli.close()
             t.join(timeout=3)
 
+    def test_video_flv_resume_preserves_pre_cut_keyframe_and_reconnects_in_place(self) -> None:
+        """Simulates mid-stream TCP drop on screenshare FLV, reconnect, and pre-cut keyframe resync."""
+        ready = threading.Event()
+        port_holder: list[int] = []
+        conn_counter = {"n": 0}
+
+        def run_server() -> None:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port_holder.append(srv.getsockname()[1])
+            ready.set()
+            try:
+                for _attempt in range(2):
+                    conn, _ = srv.accept()
+                    conn_counter["n"] += 1
+                    cur_attempt = conn_counter["n"]
+                    buf = bytearray()
+                    try:
+                        assert _srv_recv_exact(conn, 1, buf) == b"\x03"
+                        c1 = _srv_recv_exact(conn, 1536, buf)
+                        s1 = b"\x00" * 8 + b"\x66" * 1528
+                        conn.sendall(b"\x03" + s1 + c1)
+                        assert _srv_recv_exact(conn, 1536, buf) == s1
+
+                        in_cs = 128
+                        states: dict[int, list] = {}
+                        next_sid = 1
+
+                        def read_msg():
+                            nonlocal in_cs
+                            while True:
+                                b0 = _srv_recv_exact(conn, 1, buf)[0]
+                                fmt = (b0 >> 6) & 3
+                                csid = b0 & 0x3F
+                                st = states.setdefault(csid, [0, 0, 0, 0, bytearray()])
+                                if fmt == 0:
+                                    h = _srv_recv_exact(conn, 11, buf)
+                                    st[0] = (h[0] << 16) | (h[1] << 8) | h[2]
+                                    st[1] = (h[3] << 16) | (h[4] << 8) | h[5]
+                                    st[2] = h[6]
+                                    st[3] = struct.unpack("<I", h[7:11])[0]
+                                    st[4].clear()
+                                rem = st[1] - len(st[4])
+                                st[4].extend(_srv_recv_exact(conn, min(rem, in_cs), buf))
+                                if len(st[4]) == st[1]:
+                                    data = bytes(st[4])
+                                    st[4].clear()
+                                    if st[2] == 1:
+                                        in_cs = struct.unpack(">I", data[:4])[0]
+                                        continue
+                                    return st[2], st[0], st[3], data
+
+                        while True:
+                            try:
+                                mtype, _ts, msid, data = read_msg()
+                            except EOFError:
+                                break
+                            if mtype != 20:
+                                continue
+                            vals = rd.amf0_decode_all(data)
+                            cmd, tx = vals[0], vals[1]
+                            if cmd == "connect":
+                                res = rd.amf0_encode_many("_result", tx, {}, {"code": "NetConnection.Connect.Success"})
+                                _srv_send_chunked(conn, 3, 20, 0, res)
+                            elif cmd == "createStream":
+                                sid = next_sid
+                                next_sid += 1
+                                res = rd.amf0_encode_many("_result", tx, None, float(sid))
+                                _srv_send_chunked(conn, 3, 20, 0, res)
+                            elif cmd == "play":
+                                if cur_attempt == 1:
+                                    # Drain client's SetBufferLength user-control msg so close sends FIN (not RST)
+                                    read_msg()
+                                    meta_pkt = rd.amf0_encode_many("onMetaData", {"duration": 5000.0})
+                                    _srv_send_chunked(conn, 5, 18, msid, meta_pkt, ts=0)
+                                    _srv_send_chunked(conn, 5, 9, msid, b"\x13KF_INIT", ts=0)
+                                    _srv_send_chunked(conn, 5, 9, msid, b"\x23DELTA_3600", ts=3600000)
+                                    conn.shutdown(socket.SHUT_WR)
+                                    break
+                                else:
+                                    # Connection #2 (resumed at 3599500ms, relative timestamps from 0):
+                                    # Send pre-cut Keyframe at rel_ts=0 (eff=3599500 <= 3600000),
+                                    # then post-cut Interframe at rel_ts=1500 (eff=3601000 > 3600000), then Stop!
+                                    _srv_send_chunked(conn, 5, 9, msid, b"\x13KF_RESYNC", ts=0)
+                                    _srv_send_chunked(conn, 5, 9, msid, b"\x23DELTA_5000", ts=1400500)
+                                    _srv_send_chunked(conn, 2, 4, 0, struct.pack(">HI", 1, msid))
+                                    stop = rd.amf0_encode_many("onStatus", 0.0, None, {"code": "NetStream.Play.Stop"})
+                                    _srv_send_chunked(conn, 5, 20, msid, stop)
+                    finally:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=run_server, daemon=True)
+        t.start()
+        ready.wait(5)
+        port = port_holder[0]
+
+        def _make_conn() -> rd.RTMPClient:
+            c = rd.RTMPClient("127.0.0.1", port, use_tls=False, timeout=2.0)
+            c.connect_socket()
+            c.handshake()
+            c.connect_app("flvplayeras3app/test", "rtmp://127.0.0.1/flvplayeras3app/test")
+            return c
+
+        cli = _make_conn()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                flv_path = os.path.join(td, "screenshare_1_1.flv")
+                # Force an initial timeout/drop on connection #1 right after 3600s packet so reconnect_fn fires:
+                # Note: connection #1 closed after sending 2 packets (>0 bytes), so _play_stream_to_handler
+                # exits cleanly with incomplete stream (3600s < 5000s), triggering chunk #2 on closed socket -> reconnect_fn!
+                ok, cli = rd._download_single_flv(
+                    cli,
+                    "",
+                    "screenshare_1_1",
+                    flv_path,
+                    log_fn=lambda _m: None,
+                    reconnect_fn=_make_conn,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(conn_counter["n"], 2)
+
+                # Parse written FLV video tags (type 9) in order
+                with open(flv_path, "rb") as f:
+                    raw = f.read()
+                pos = 13  # skip FLV header + PrevTagSize0
+                video_tags: list[tuple[int, bytes]] = []
+                while pos + 11 <= len(raw):
+                    ttype = raw[pos]
+                    dsize = (raw[pos + 1] << 16) | (raw[pos + 2] << 8) | raw[pos + 3]
+                    ts = (raw[pos + 4] << 16) | (raw[pos + 5] << 8) | raw[pos + 6] | (raw[pos + 7] << 24)
+                    body = raw[pos + 11 : pos + 11 + dsize]
+                    if ttype == 9:
+                        video_tags.append((ts, body))
+                    pos += 11 + dsize + 4
+
+                # Must contain: KF_INIT (0), DELTA_3600 (3600000), KF_RESYNC (clamped to 3600000), DELTA_5000 (5000000)
+                self.assertEqual(
+                    video_tags,
+                    [
+                        (0, b"\x13KF_INIT"),
+                        (3600000, b"\x23DELTA_3600"),
+                        (3600000, b"\x13KF_RESYNC"),
+                        (5000000, b"\x23DELTA_5000"),
+                    ],
+                )
+        finally:
+            cli.close()
+            t.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()

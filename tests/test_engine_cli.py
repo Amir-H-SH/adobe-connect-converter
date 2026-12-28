@@ -305,6 +305,85 @@ class TestEngineAndCLI(unittest.TestCase):
                 self.assertEqual(os.path.basename(r1.output_path), "فیزیک ۱.mp4")
                 self.assertEqual(os.path.basename(r2.output_path), "فیزیک ۱_2.mp4")
 
+    def test_zip_slip_archive_is_rejected_safely(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir)
+            evil_target = os.path.join(td, "escaped_evil.txt")
+            bad_zip = os.path.join(td, "malicious.zip")
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escaped_evil.txt", "pwned")
+                zf.writestr("mainstream.xml", "<root></root>")
+
+            engine = ConversionEngine(log_fn=lambda _m: None)
+            res = engine.process_local_zip(bad_zip, JobConfig(output_dir=out_dir))
+            self.assertEqual(res.status, "failed")
+            self.assertFalse(os.path.exists(evil_target))
+
+    def test_preserve_source_dir_leaves_user_folder_and_output_dir_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            user_dir = os.path.join(td, "user_session")
+            out_dir = os.path.join(td, "desktop_out")
+            os.makedirs(user_dir)
+            os.makedirs(out_dir)
+
+            with open(os.path.join(user_dir, "cameraVoip_0_1.flv"), "wb") as f:
+                f.write(b"FLV" + b"\x00" * 2048)
+            pdf_path = os.path.join(td, "lecture.pdf")
+            with Image.new("RGB", (400, 300), (255, 255, 255)) as p1:
+                p1.save(pdf_path, "PDF")
+
+            ft_path = os.path.join(user_dir, "ftcontent1.json")
+            with open(ft_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    [
+                        {"time_ms": 0, "values": ["onMetaData", {"duration": 10.0}]},
+                        {"time_ms": 0, "values": ["playEvent", {}, "setContentSo", [{"name": "ctID", "newValue": 9.0}]]},
+                    ],
+                    f,
+                )
+            with open(os.path.join(user_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "meta": {
+                            "raw_url": "https://uni.ac.ir/p1/",
+                            "page_url": "https://uni.ac.ir/p1/",
+                            "host": "uni.ac.ir",
+                            "rtmp": {"scheme": "rtmps", "host": "uni.ac.ir", "port": 2443, "use_tls": True, "origin_prefix": ""},
+                        },
+                        "media_streams": [{"stem": "cameraVoip_0_1", "stream_type": "cameraVoip", "start_ms": 0, "end_ms": 10000}],
+                        "pod_streams": [{"file_name": "FtContent1", "pod_type": "FtContent", "events_path": ft_path}],
+                        "contents": {"9": {"ct_id": "9", "name": "lecture.pdf", "content_type": "pdf2swf"}},
+                    },
+                    f,
+                )
+
+            before_files = sorted(os.listdir(user_dir))
+
+            def _fake_render(**kwargs):
+                # Scratch work_dir passed to composer must NOT be user_dir or inside out_dir!
+                self.assertNotEqual(os.path.abspath(kwargs["work_dir"]), os.path.abspath(user_dir))
+                self.assertFalse(os.path.abspath(kwargs["work_dir"]).startswith(os.path.abspath(out_dir)))
+                with open(kwargs["output_filepath"], "wb") as out_f:
+                    out_f.write(b"\x00" * 512)
+                return True
+
+            with (
+                patch("ac_converter.engine.probe_media", return_value=(True, False, 10.0)),
+                patch(
+                    "ac_converter.engine.fetch_session_assets",
+                    return_value=FetchedAssets(pdf_paths={"9": pdf_path}, exported_files=[pdf_path]),
+                ),
+                patch("ac_converter.engine.render_session", side_effect=_fake_render),
+            ):
+                rc = run_cli([user_dir, "-o", out_dir, "-n", "clean_run"])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(sorted(os.listdir(user_dir)), before_files)
+            self.assertEqual(os.listdir(out_dir), ["clean_run"])
+
 
 if __name__ == "__main__":
     unittest.main()
