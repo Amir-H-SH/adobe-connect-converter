@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
 import os
 import queue
 import re
 import shutil
+import site
 import subprocess
 import sys
 import threading
 import tkinter as tk
-from collections.abc import Iterable
-from dataclasses import dataclass
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 from ac_converter import __version__
@@ -20,6 +21,31 @@ from ac_converter.bidi_ui import format_ui_text
 from ac_converter.engine import ConversionEngine, derive_name_from_url, get_default_output_dir
 from ac_converter.models import JobConfig
 from ac_converter.url_parser import fetch_page_title, sanitize_filename
+
+
+def _ensure_local_venv_packages() -> None:
+    """Attach local `.venv` site-packages if launched with system Python."""
+    if getattr(sys, "frozen", False) or sys.prefix != sys.base_prefix:
+        return
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    for venv_name in (".venv", "venv"):
+        venv_dir = os.path.join(repo_root, venv_name)
+        candidates = (
+            [os.path.join(venv_dir, "Lib", "site-packages")]
+            if os.name == "nt"
+            else [
+                os.path.join(venv_dir, "lib", ver, "site-packages"),
+                os.path.join(venv_dir, "lib64", ver, "site-packages"),
+            ]
+        )
+        for sp in candidates:
+            if os.path.isdir(sp):
+                site.addsitedir(sp)
+                return
+
+
+_ensure_local_venv_packages()
 
 try:
     import sv_ttk
@@ -72,6 +98,35 @@ LOG_PALETTES: dict[str, dict[str, str]] = {
         "info": "#1565c0",
         "sep": "#888888",
         "normal": "#222222",
+    },
+}
+
+FALLBACK_UI_THEMES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#1c1c1c",
+        "surface": "#252526",
+        "input_bg": "#2d2d30",
+        "fg": "#e6e6e6",
+        "muted_fg": "#9e9e9e",
+        "border": "#3c3c3c",
+        "btn_bg": "#333337",
+        "btn_active": "#3e3e42",
+        "accent": "#0078d4",
+        "accent_active": "#1984d8",
+        "select_bg": "#094771",
+    },
+    "light": {
+        "bg": "#f3f3f3",
+        "surface": "#ffffff",
+        "input_bg": "#ffffff",
+        "fg": "#1e1e1e",
+        "muted_fg": "#6e6e6e",
+        "border": "#d0d0d0",
+        "btn_bg": "#e7e7e7",
+        "btn_active": "#dcdcdc",
+        "accent": "#0067c0",
+        "accent_active": "#005a9e",
+        "select_bg": "#cce4f7",
     },
 }
 
@@ -328,13 +383,9 @@ class AdobeConnectConverterApp:
         self.overwrite_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Ready.")
 
-        if HAS_SV_TTK:
-            sv_ttk.set_theme(self._theme)
-        _apply_windows_titlebar_theme(self.root, dark=(self._theme == "dark"))
-
-        self._configure_styles()
+        self._apply_theme()
         self._build_ui()
-        self._apply_log_colors()
+        self._apply_text_widget_theme()
         self._sync_settings_for_tab()
         self._bind_universal_shortcuts()
         self._bind_menu_dismiss_handlers()
@@ -375,6 +426,141 @@ class AdobeConnectConverterApp:
         except Exception:
             pass
 
+    def _apply_theme(self) -> None:
+        """Apply Fluent `sv_ttk` theme when installed, or built-in native Dark/Light `ttk` theme otherwise."""
+        if HAS_SV_TTK and sv_ttk is not None:
+            sv_ttk.set_theme(self._theme)
+        else:
+            self._apply_fallback_ttk_theme(self._theme)
+        _apply_windows_titlebar_theme(self.root, dark=(self._theme == "dark"))
+        self._configure_styles()
+
+    def _apply_fallback_ttk_theme(self, theme_name: str) -> None:
+        """Style standard `ttk` (`clam`) in clean Dark or Light colors when `sv_ttk` is not installed."""
+        pal = FALLBACK_UI_THEMES.get(theme_name, FALLBACK_UI_THEMES["dark"])
+        style = ttk.Style(self.root)
+        try:
+            if "clam" in style.theme_names():
+                style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        self.root.configure(background=pal["bg"])
+        self.root.option_add("*TCombobox*Listbox*Background", pal["input_bg"])
+        self.root.option_add("*TCombobox*Listbox*Foreground", pal["fg"])
+        self.root.option_add("*TCombobox*Listbox*selectBackground", pal["accent"])
+        self.root.option_add("*TCombobox*Listbox*selectForeground", "#ffffff")
+
+        try:
+            style.configure(".", background=pal["bg"], foreground=pal["fg"], bordercolor=pal["border"])
+            style.configure("TFrame", background=pal["bg"])
+            style.configure("TLabelframe", background=pal["bg"], bordercolor=pal["border"])
+            style.configure("TLabelframe.Label", background=pal["bg"], foreground=pal["fg"])
+            style.configure("TLabel", background=pal["bg"], foreground=pal["fg"])
+            style.map("TLabel", foreground=[("disabled", pal["muted_fg"])])
+
+            style.configure(
+                "TButton",
+                background=pal["btn_bg"],
+                foreground=pal["fg"],
+                bordercolor=pal["border"],
+                focusthickness=1,
+            )
+            style.map(
+                "TButton",
+                background=[("active", pal["btn_active"]), ("disabled", pal["bg"])],
+                foreground=[("disabled", pal["muted_fg"])],
+            )
+            style.configure(
+                "Primary.Accent.TButton",
+                background=pal["accent"],
+                foreground="#ffffff",
+                bordercolor=pal["accent"],
+            )
+            style.map(
+                "Primary.Accent.TButton",
+                background=[("active", pal["accent_active"]), ("disabled", pal["btn_bg"])],
+                foreground=[("disabled", pal["muted_fg"])],
+            )
+
+            style.configure(
+                "TEntry",
+                fieldbackground=pal["input_bg"],
+                foreground=pal["fg"],
+                insertcolor=pal["fg"],
+                bordercolor=pal["border"],
+            )
+            style.map(
+                "TEntry",
+                fieldbackground=[("disabled", pal["bg"])],
+                foreground=[("disabled", pal["muted_fg"])],
+            )
+
+            style.configure(
+                "TCombobox",
+                fieldbackground=pal["input_bg"],
+                background=pal["btn_bg"],
+                foreground=pal["fg"],
+                arrowcolor=pal["fg"],
+                bordercolor=pal["border"],
+            )
+            style.map(
+                "TCombobox",
+                fieldbackground=[("readonly", pal["input_bg"]), ("disabled", pal["bg"])],
+                foreground=[("readonly", pal["fg"]), ("disabled", pal["muted_fg"])],
+            )
+
+            style.configure("TCheckbutton", background=pal["bg"], foreground=pal["fg"], indicatorbackground=pal["input_bg"])
+            style.map(
+                "TCheckbutton",
+                background=[("active", pal["bg"])],
+                foreground=[("disabled", pal["muted_fg"])],
+            )
+
+            style.configure("TNotebook", background=pal["bg"], bordercolor=pal["border"])
+            style.configure("TNotebook.Tab", background=pal["btn_bg"], foreground=pal["fg"], padding=(12, 6))
+            style.map(
+                "TNotebook.Tab",
+                background=[("selected", pal["surface"]), ("active", pal["btn_active"])],
+                foreground=[("disabled", pal["muted_fg"])],
+            )
+
+            style.configure(
+                "Treeview",
+                background=pal["surface"],
+                fieldbackground=pal["surface"],
+                foreground=pal["fg"],
+                bordercolor=pal["border"],
+            )
+            style.map(
+                "Treeview",
+                background=[("selected", pal["select_bg"])],
+                foreground=[("selected", "#ffffff" if theme_name == "dark" else pal["fg"])],
+            )
+            style.configure(
+                "Treeview.Heading",
+                background=pal["btn_bg"],
+                foreground=pal["fg"],
+                bordercolor=pal["border"],
+            )
+            style.map("Treeview.Heading", background=[("active", pal["btn_active"])])
+
+            style.configure(
+                "Horizontal.TProgressbar",
+                troughcolor=pal["input_bg"],
+                background=pal["accent"],
+                bordercolor=pal["border"],
+            )
+            style.configure(
+                "Vertical.TScrollbar",
+                troughcolor=pal["bg"],
+                background=pal["btn_bg"],
+                arrowcolor=pal["fg"],
+                bordercolor=pal["border"],
+            )
+        except tk.TclError:
+            pass
+
     def _configure_styles(self) -> None:
         """Fine-tune ttk spacing and Treeview row height so Persian & English text breathe cleanly."""
         style = ttk.Style(self.root)
@@ -407,11 +593,13 @@ class AdobeConnectConverterApp:
         ttk.Button(
             right_bar, text="Help & About", style="Compact.TButton", command=self._show_help_about_dialog
         ).pack(side=tk.LEFT, padx=(0, 6))
-        if HAS_SV_TTK:
-            self.theme_btn = ttk.Button(
-                right_bar, text="Light Theme", style="Compact.TButton", command=self._toggle_theme
-            )
-            self.theme_btn.pack(side=tk.LEFT)
+        self.theme_btn = ttk.Button(
+            right_bar,
+            text=self._theme_button_label(),
+            style="Compact.TButton",
+            command=self._toggle_theme,
+        )
+        self.theme_btn.pack(side=tk.LEFT)
 
         # --- Tabbed Input & Queue Workspace ---
         self.notebook = ttk.Notebook(container)
@@ -483,9 +671,8 @@ class AdobeConnectConverterApp:
         ctrl_row = ttk.Frame(container)
         ctrl_row.grid(row=3, column=0, sticky="ew", pady=(0, 6))
 
-        start_style = "Primary.Accent.TButton" if HAS_SV_TTK else "Action.TButton"
         self.start_btn = ttk.Button(
-            ctrl_row, text="Start Conversion", style=start_style, command=self._start_queue
+            ctrl_row, text="Start Conversion", style="Primary.Accent.TButton", command=self._start_queue
         )
         self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
 
@@ -543,7 +730,11 @@ class AdobeConnectConverterApp:
         self.add_url_btn = ttk.Button(
             row1, text="Add to Queue", style="Compact.TButton", command=self._add_url_item
         )
-        self.add_url_btn.pack(side=tk.LEFT)
+        self.add_url_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.import_batch_btn = ttk.Button(
+            row1, text="Import .txt...", style="Compact.TButton", command=self._import_batch_urls
+        )
+        self.import_batch_btn.pack(side=tk.LEFT)
 
         tree_wrap = ttk.Frame(parent)
         tree_wrap.grid(row=1, column=0, sticky="nsew")
@@ -652,6 +843,7 @@ class AdobeConnectConverterApp:
             self.delete_zip_chk.pack(side=tk.LEFT, padx=(0, 16))
             self.overwrite_chk.pack(side=tk.LEFT)
         else:
+            self.export_slides_chk.pack(side=tk.LEFT, padx=(0, 16))
             self.overwrite_chk.pack(side=tk.LEFT)
 
         self._on_format_changed()
@@ -690,12 +882,16 @@ class AdobeConnectConverterApp:
         help_tab = ttk.Frame(nb, padding=10)
         nb.add(help_tab, text="  Quick Guide  ")
 
+        pal = FALLBACK_UI_THEMES.get(self._theme, FALLBACK_UI_THEMES["dark"])
         help_text = scrolledtext.ScrolledText(
             help_tab,
             wrap=tk.WORD,
             font=("Segoe UI", 9) if os.name == "nt" else ("TkDefaultFont", 10),
             borderwidth=0,
             highlightthickness=0,
+            background=pal["surface"],
+            foreground=pal["fg"],
+            insertbackground=pal["fg"],
         )
         help_text.pack(fill=tk.BOTH, expand=True)
 
@@ -777,16 +973,26 @@ class AdobeConnectConverterApp:
         y = self.root.winfo_y() + (self.root.winfo_height() - dlg.winfo_height()) // 2
         dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
 
+    def _theme_button_label(self) -> str:
+        return "☀ Light Mode" if self._theme == "dark" else "☾ Dark Mode"
+
     def _toggle_theme(self) -> None:
         self._close_active_menu()
-        if not HAS_SV_TTK:
-            return
         self._theme = "light" if self._theme == "dark" else "dark"
-        sv_ttk.set_theme(self._theme)
-        _apply_windows_titlebar_theme(self.root, dark=(self._theme == "dark"))
-        self._configure_styles()
+        self._apply_theme()
+        self._apply_text_widget_theme()
+        self.theme_btn.configure(text=self._theme_button_label())
+
+    def _apply_text_widget_theme(self) -> None:
+        pal = FALLBACK_UI_THEMES.get(self._theme, FALLBACK_UI_THEMES["dark"])
+        self.log_text.configure(
+            background=pal["surface"],
+            foreground=pal["fg"],
+            insertbackground=pal["fg"],
+            selectbackground=pal["select_bg"],
+            selectforeground="#ffffff" if self._theme == "dark" else pal["fg"],
+        )
         self._apply_log_colors()
-        self.theme_btn.configure(text="Dark Theme" if self._theme == "light" else "Light Theme")
 
     def _apply_log_colors(self) -> None:
         palette = LOG_PALETTES.get(self._theme, LOG_PALETTES["dark"])
@@ -1006,9 +1212,34 @@ class AdobeConnectConverterApp:
         if not raw:
             messagebox.showinfo("Missing URL", "Paste an Adobe Connect recording URL (with ?session=...) first.")
             return
-        if self._enqueue_target(TAB_URL, raw, self.custom_name_var.get()):
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not lines:
+            return
+        custom = self.custom_name_var.get() if len(lines) == 1 else ""
+        added = False
+        for target in lines:
+            if self._enqueue_target(TAB_URL, target, custom):
+                added = True
+        if added:
             self.url_var.set("")
             self.custom_name_var.set("")
+
+    def _import_batch_urls(self) -> None:
+        if self._is_running:
+            return
+        path = filedialog.askopenfilename(
+            title="Select Batch Text File (one URL/path per line)",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            targets = load_batch_file(path)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not read batch file:\n{e}")
+            return
+        for target in targets:
+            self._enqueue_target(TAB_URL, target)
 
     def _browse_zip_files(self) -> None:
         if self._is_running:
@@ -1116,6 +1347,7 @@ class AdobeConnectConverterApp:
                 self.name_entry,
                 self.url_entry,
                 self.add_url_btn,
+                self.import_batch_btn,
                 self.add_zip_btn,
                 self.add_dir_btn,
                 self.out_entry,
@@ -1134,6 +1366,7 @@ class AdobeConnectConverterApp:
                 self.name_entry,
                 self.url_entry,
                 self.add_url_btn,
+                self.import_batch_btn,
                 self.add_zip_btn,
                 self.add_dir_btn,
                 self.out_entry,
@@ -1190,7 +1423,7 @@ class AdobeConnectConverterApp:
         fmt = FORMAT_MAP.get(self.format_var.get(), "mp4")
         width, height = QUALITY_PRESETS.get(self.quality_var.get(), (1280, 720))
         mode = MODE_MAP.get(self.mode_var.get(), "auto") if tab == TAB_URL else "zip"
-        export_slides = bool(self.export_slides_var.get()) if tab == TAB_URL else False
+        export_slides = bool(self.export_slides_var.get())
         delete_zip = bool(self.delete_zip_var.get()) if tab == TAB_URL else False
         overwrite = bool(self.overwrite_var.get())
 
@@ -1371,6 +1604,8 @@ class AdobeConnectConverterApp:
             ):
                 return
             self._cancel_queue()
+            if self._worker is not None and self._worker.is_alive():
+                self._worker.join(timeout=2.5)
         self.root.destroy()
 
 

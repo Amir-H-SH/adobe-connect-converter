@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import main as app_main
 from ac_converter.ui.app import (
+    FALLBACK_UI_THEMES,
     MODE_MAP,
     classify_log_tag,
     classify_target,
@@ -171,6 +172,51 @@ class TestUIAndPackaging(unittest.TestCase):
         existing.append("فیزیک ۱_2")
         self.assertEqual(resolve_unique_queue_name(existing, "فیزیک ۱"), "فیزیک ۱_3")
         self.assertEqual(resolve_unique_queue_name(existing, "lecture_a"), "lecture_a_2")
+
+    def test_persian_bidi_mixed_ltr_log_with_numbers_and_brackets(self) -> None:
+        from ac_converter.bidi_ui import format_ui_text, reshape_persian_arabic
+
+        # 1) Embedded numbered Persian title inside English log line:
+        # Reading right-to-left must be "جلسه" (right) -> "۲" -> "فیزیک" -> "۱" (left)
+        line = format_ui_text("[*] Detected session title: جلسه ۲ فیزیک ۱", force=True)
+        self.assertTrue(line.startswith("[*] Detected session title: "))
+        shaped_jalseh_rev = "".join(reversed(reshape_persian_arabic("جلسه")))
+        shaped_fizik_rev = "".join(reversed(reshape_persian_arabic("فیزیک")))
+        self.assertIn(shaped_jalseh_rev, line)
+        self.assertIn(shaped_fizik_rev, line)
+        self.assertLess(line.index(shaped_fizik_rev), line.index(shaped_jalseh_rev))
+        self.assertLess(line.index("۱"), line.index(shaped_fizik_rev))
+
+        # 2) Embedded Persian title with parentheses & digit inside English log line:
+        # Parentheses must stay balanced '(' before ')', never '...) ...)'
+        br_line = format_ui_text("[+] Done! 'کلاس (گروه ۱)' created", force=True)
+        self.assertTrue(br_line.startswith("[+] Done! '"))
+        self.assertTrue(br_line.endswith("' created"))
+        self.assertEqual(br_line.count("("), 1)
+        self.assertEqual(br_line.count(")"), 1)
+        self.assertLess(br_line.index("("), br_line.index(")"))
+
+        # 3) RTL line ending with parenthesized English acronym "(AI)"
+        rtl_en = format_ui_text("کلاس هوش مصنوعی (AI)", force=True)
+        self.assertTrue(rtl_en.startswith("(AI)"))
+
+    def test_fallback_dark_and_light_palettes_complete(self) -> None:
+        required_keys = {
+            "bg",
+            "surface",
+            "input_bg",
+            "fg",
+            "muted_fg",
+            "border",
+            "btn_bg",
+            "btn_active",
+            "accent",
+            "accent_active",
+            "select_bg",
+        }
+        self.assertTrue(required_keys.issubset(FALLBACK_UI_THEMES["dark"].keys()))
+        self.assertTrue(required_keys.issubset(FALLBACK_UI_THEMES["light"].keys()))
+        self.assertNotEqual(FALLBACK_UI_THEMES["dark"]["bg"], FALLBACK_UI_THEMES["light"]["bg"])
 
 
 if __name__ == "__main__":

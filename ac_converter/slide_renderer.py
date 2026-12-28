@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import html
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import re
 import threading
 from typing import Any, Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 try:
     import pypdfium2 as pdfium
@@ -20,10 +21,62 @@ except ImportError:
     pdfium = None
     HAS_PDFIUM = False
 
+from .bidi_ui import format_ui_text, has_rtl_chars
 from .models import FetchedAssets, PresenterSlideAsset, SlideSegment
 
 HTML_TAG_RE = re.compile(r"<[^>]+>")
+HTML_BR_RE = re.compile(r"<(?:br\s*/?|/p\s*>\s*<p\b[^>]*|/div\s*>\s*<div\b[^>]*)>", re.IGNORECASE)
+HTML_FONT_SIZE_RE = re.compile(r'\bsize=["\']?(\d+)["\']?', re.IGNORECASE)
 MAX_BASE_PAGE_CACHE = 24
+
+_UNICODE_FONT_CANDIDATES = (
+    # Windows
+    "C:/Windows/Fonts/tahoma.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    # Linux (Ubuntu/Debian/Fedora/Arch)
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    # macOS
+    "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+)
+
+
+def _load_whiteboard_font(px_size: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    size = max(10, int(px_size))
+    for cand in _UNICODE_FONT_CANDIDATES:
+        if os.path.isfile(cand):
+            try:
+                return ImageFont.truetype(cand, size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _extract_whiteboard_text(raw_html: str) -> tuple[str, int]:
+    """Convert Adobe Connect whiteboard `htmlText` into clean unescaped multi-line text and point size."""
+    if not raw_html:
+        return "", 16
+    font_pt = 16
+    m_sz = HTML_FONT_SIZE_RE.search(raw_html)
+    if m_sz:
+        try:
+            parsed_sz = int(m_sz.group(1))
+            if 6 <= parsed_sz <= 144:
+                font_pt = parsed_sz
+        except ValueError:
+            pass
+    with_newlines = HTML_BR_RE.sub("\n", raw_html)
+    stripped = html.unescape(HTML_TAG_RE.sub("", with_newlines))
+    lines = [ln.strip() for ln in stripped.splitlines()]
+    cleaned = "\n".join(ln for ln in lines if ln).strip()
+    return cleaned, font_pt
 
 
 class SlideRenderCancelledError(Exception):
@@ -258,6 +311,33 @@ def draw_whiteboard_overlay(
     ov_h = max(1, ch * ss)
     overlay_hi = Image.new("RGBA", (ov_w, ov_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay_hi)
+    has_drawn = False
+
+    def _composite_clipped(
+        bounds: tuple[float, float, float, float],
+        pad: float,
+        translucent: bool,
+        render_fn: Callable[[ImageDraw.ImageDraw, int, int], None],
+    ) -> None:
+        nonlocal has_drawn
+        if not translucent or not has_drawn:
+            render_fn(draw, 0, 0)
+            has_drawn = True
+            return
+        bx0 = max(0, int(math.floor(bounds[0] - pad)))
+        by0 = max(0, int(math.floor(bounds[1] - pad)))
+        bx1 = min(ov_w, int(math.ceil(bounds[2] + pad)))
+        by1 = min(ov_h, int(math.ceil(bounds[3] + pad)))
+        if bx1 <= bx0 or by1 <= by0:
+            return
+        patch = Image.new("RGBA", (bx1 - bx0, by1 - by0), (0, 0, 0, 0))
+        try:
+            pdraw = ImageDraw.Draw(patch)
+            render_fn(pdraw, -bx0, -by0)
+            overlay_hi.alpha_composite(patch, dest=(bx0, by0))
+            has_drawn = True
+        finally:
+            patch.close()
 
     for sh in shapes:
         if not isinstance(sh, dict):
@@ -279,6 +359,7 @@ def draw_whiteboard_overlay(
 
         line_w = max(ss, int(round(raw_weight * avg_scale * ss)))
         pts = sh.get("pts")
+        is_translucent = stroke_rgba[3] < 255
 
         if stype in ("pencil", "highlighter", "freehand", "polyline") or (
             isinstance(pts, list)
@@ -299,13 +380,21 @@ def draw_whiteboard_overlay(
             if not screen_pts:
                 continue
             r = max(0.5 * ss, line_w / 2.0)
-            if len(screen_pts) == 1:
-                cx, cy = screen_pts[0]
-                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
-            else:
-                draw.line(screen_pts, fill=stroke_rgba, width=line_w, joint="curve")
-                for cx, cy in (screen_pts[0], screen_pts[-1]):
-                    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
+            xs = [pt[0] for pt in screen_pts]
+            ys = [pt[1] for pt in screen_pts]
+            p_bounds = (min(xs), min(ys), max(xs), max(ys))
+
+            def _draw_poly(target_draw: ImageDraw.ImageDraw, dx_off: int, dy_off: int) -> None:
+                shifted = [(px + dx_off, py + dy_off) for px, py in screen_pts]
+                if len(shifted) == 1:
+                    cx, cy = shifted[0]
+                    target_draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
+                else:
+                    target_draw.line(shifted, fill=stroke_rgba, width=line_w, joint="curve")
+                    for cx, cy in (shifted[0], shifted[-1]):
+                        target_draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=stroke_rgba)
+
+            _composite_clipped(p_bounds, r + 2.0, is_translucent, _draw_poly)
             continue
 
         if stype in ("line", "arrow"):
@@ -315,14 +404,21 @@ def draw_whiteboard_overlay(
             else:
                 p0 = _to_ss(sx, sy)
                 p1 = _to_ss(sx + sw, sy + sh_h)
-            draw.line([p0, p1], fill=stroke_rgba, width=line_w)
-            if stype == "arrow":
-                dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-                ang = math.atan2(dy, dx)
-                head_len = max(8.0 * ss, line_w * 4.0)
-                left = (p1[0] - head_len * math.cos(ang - 0.45), p1[1] - head_len * math.sin(ang - 0.45))
-                right = (p1[0] - head_len * math.cos(ang + 0.45), p1[1] - head_len * math.sin(ang + 0.45))
-                draw.polygon([p1, left, right], fill=stroke_rgba)
+            head_len = max(8.0 * ss, line_w * 4.0) if stype == "arrow" else float(line_w)
+            l_bounds = (min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1]))
+
+            def _draw_line_arrow(target_draw: ImageDraw.ImageDraw, dx_off: int, dy_off: int) -> None:
+                q0 = (p0[0] + dx_off, p0[1] + dy_off)
+                q1 = (p1[0] + dx_off, p1[1] + dy_off)
+                target_draw.line([q0, q1], fill=stroke_rgba, width=line_w)
+                if stype == "arrow":
+                    dx, dy = q1[0] - q0[0], q1[1] - q0[1]
+                    ang = math.atan2(dy, dx)
+                    left = (q1[0] - head_len * math.cos(ang - 0.45), q1[1] - head_len * math.sin(ang - 0.45))
+                    right = (q1[0] - head_len * math.cos(ang + 0.45), q1[1] - head_len * math.sin(ang + 0.45))
+                    target_draw.polygon([q1, left, right], fill=stroke_rgba)
+
+            _composite_clipped(l_bounds, head_len + 2.0, is_translucent, _draw_line_arrow)
             continue
 
         x0, y0 = _to_ss(sx, sy)
@@ -332,15 +428,42 @@ def draw_whiteboard_overlay(
         fill_rgba = None
         if sh.get("fillCol") is not None and int(float(sh.get("fillCol", -1))) >= 0:
             fill_rgba = _int_to_rgba(sh.get("fillCol"), alpha)
+        shape_translucent = is_translucent or (fill_rgba is not None and fill_rgba[3] < 255)
 
         if stype in ("rect", "rectangle"):
-            draw.rectangle(bbox, fill=fill_rgba, outline=stroke_rgba, width=line_w)
+            _composite_clipped(
+                bbox,
+                line_w + 2.0,
+                shape_translucent,
+                lambda td, dx_o, dy_o: td.rectangle(
+                    (bbox[0] + dx_o, bbox[1] + dy_o, bbox[2] + dx_o, bbox[3] + dy_o),
+                    fill=fill_rgba,
+                    outline=stroke_rgba,
+                    width=line_w,
+                ),
+            )
         elif stype in ("ellipse", "oval", "circle"):
-            draw.ellipse(bbox, fill=fill_rgba, outline=stroke_rgba, width=line_w)
+            _composite_clipped(
+                bbox,
+                line_w + 2.0,
+                shape_translucent,
+                lambda td, dx_o, dy_o: td.ellipse(
+                    (bbox[0] + dx_o, bbox[1] + dy_o, bbox[2] + dx_o, bbox[3] + dy_o),
+                    fill=fill_rgba,
+                    outline=stroke_rgba,
+                    width=line_w,
+                ),
+            )
         elif stype == "text":
-            txt = HTML_TAG_RE.sub("", str(sh.get("htmlText", "") or "")).strip()
+            raw_html = str(sh.get("htmlText", "") or sh.get("text", "") or "")
+            txt, font_pt = _extract_whiteboard_text(raw_html)
             if txt:
-                draw.text((bbox[0], bbox[1]), txt, fill=stroke_rgba)
+                if has_rtl_chars(txt):
+                    txt = format_ui_text(txt, force=True)
+                px_font = max(10 * ss, int(round(font_pt * avg_scale * ss)))
+                wb_font = _load_whiteboard_font(px_font)
+                draw.text((bbox[0], bbox[1]), txt, fill=stroke_rgba, font=wb_font)
+                has_drawn = True
 
     if ss > 1:
         overlay = overlay_hi.resize((cw, ch), Image.Resampling.LANCZOS)
@@ -394,6 +517,7 @@ def render_slide_timeline(
     height: int = 720,
     cancel_event: threading.Event | None = None,
     log_fn: Callable[[str], None] | None = None,
+    progress_fn: Callable[[int, int], None] | None = None,
 ) -> str | None:
     """
     Render every unique slide + whiteboard state referenced in `segments` into
@@ -465,8 +589,9 @@ def render_slide_timeline(
 
         return None
 
+    total_segments = len(segments)
     try:
-        for seg in segments:
+        for seg_idx, seg in enumerate(segments, 1):
             if cancel_event and cancel_event.is_set():
                 raise SlideRenderCancelledError("Slide rendering cancelled by user.")
 
@@ -523,6 +648,8 @@ def render_slide_timeline(
             png_cache[fkey] = out_png
             seg.image_path = out_png
             rendered_count += 1
+            if progress_fn:
+                progress_fn(seg_idx, total_segments)
 
         if log_fn:
             wb_frames = sum(1 for k in png_cache if k[3])

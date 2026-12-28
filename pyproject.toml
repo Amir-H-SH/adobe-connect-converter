@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adobe-connect-converter"
+version = "2.1.0"
+description = "Download and convert recorded Adobe Connect classes (v9 - v11.2+) with synchronized PDF/PPTX slides, whiteboard annotations, and screenshare."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Amirhossein Shahmohammadi" }
+]
+keywords = ["adobe-connect", "rtmps", "downloader", "converter", "ffmpeg", "lms"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications",
+    "Intended Audience :: Education",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video :: Conversion",
+]
+dependencies = [
+    "sv-ttk>=2.6.0,<3.0.0",
+    "tkinterdnd2>=0.4.2,<1.0.0",
+    "pypdfium2>=4.30.0,<6.0.0",
+    "Pillow>=10.0.0,<13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Amir-H-SH/adobe-connect-converter"
+Repository = "https://github.com/Amir-H-SH/adobe-connect-converter"
+Issues = "https://github.com/Amir-H-SH/adobe-connect-converter/issues"
+
+[project.scripts]
+ac-converter = "ac_converter.cli:run_cli"
+
+[project.gui-scripts]
+ac-converter-gui = "ac_converter.ui.app:launch_gui"
+
+[tool.setuptools]
+py-modules = ["main"]
+packages = ["ac_converter", "ac_converter.ui"]

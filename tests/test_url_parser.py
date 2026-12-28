@@ -25,6 +25,14 @@ class TestURLParser(unittest.TestCase):
         self.assertEqual(sanitize_filename("   "), "output_video")
         self.assertEqual(sanitize_filename("...lecture..."), "lecture")
         self.assertEqual(sanitize_filename("part1\\part2"), "part1_part2")
+        self.assertEqual(sanitize_filename("CON"), "_CON")
+        self.assertEqual(sanitize_filename("aux.pdf"), "_aux.pdf")
+        self.assertEqual(sanitize_filename("lec\n01\tfinal.mp3"), "lec 01 final")
+
+        long_fa = ("کلاس اصول تصویرنگاری پزشکی دانشگاه تبریز " * 8) + ".pdf"
+        sanitized_fa = sanitize_filename(long_fa)
+        self.assertTrue(sanitized_fa.endswith(".pdf"))
+        self.assertLessEqual(len(sanitized_fa.encode("utf-8")), 180)
 
     def test_prepare_zip_download_request_preserves_session(self) -> None:
         url, sess = prepare_zip_download_request(

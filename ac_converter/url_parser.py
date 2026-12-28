@@ -22,12 +22,54 @@ class MetadataAuthError(MetadataError):
     """Raised when the session token has expired or login is required."""
 
 
-def sanitize_filename(name: str) -> str:
-    """Remove characters that are invalid in Windows/Linux filenames."""
-    cleaned = re.sub(r'[\\/*?:"<>|]', "_", name).strip()
-    if cleaned.lower().endswith(".mp4"):
+_WIN_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_PRESERVED_ASSET_EXTS = (".pdf", ".pptx", ".ppt", ".ppsx", ".pps", ".pptm", ".png", ".jpg", ".jpeg", ".gif", ".zip")
+
+
+def sanitize_filename(name: str, max_chars: int = 100, max_bytes: int = 180) -> str:
+    """
+    Sanitize a filename across Windows, Linux, and macOS:
+      - Removes control characters and invalid path characters (`\\ / * ? : " < > |`)
+      - Strips trailing `.mp4` / `.mp3` media extensions
+      - Guards Windows reserved device names (`CON`, `AUX`, `NUL`, `COM1`..`9`, `LPT1`..`9`)
+      - Bounds character count and UTF-8 byte length so `<stem>/<stem>.mp4` never hits
+        Linux 255-byte `NAME_MAX` or Windows 260-char `MAX_PATH` on long Persian titles.
+    """
+    no_ctrl = re.sub(r"[\x00-\x1f\x7f]+", " ", name or "")
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", no_ctrl).strip()
+    if cleaned.lower().endswith((".mp4", ".mp3")):
         cleaned = cleaned[:-4]
-    return cleaned.strip(" .") or "output_video"
+    cleaned = cleaned.strip(" .")
+    if not cleaned:
+        return "output_video"
+
+    # Preserve recognized asset extensions (.pdf, .pptx, ...) if truncating long names
+    ext = ""
+    stem = cleaned
+    if cleaned.lower().endswith(_PRESERVED_ASSET_EXTS):
+        dot_idx = cleaned.rfind(".")
+        if dot_idx > 0:
+            stem, ext = cleaned[:dot_idx], cleaned[dot_idx:]
+
+    max_stem_chars = max(16, max_chars - len(ext))
+    max_stem_bytes = max(32, max_bytes - len(ext.encode("utf-8")))
+    if len(stem) > max_stem_chars:
+        stem = stem[:max_stem_chars]
+    while len(stem.encode("utf-8")) > max_stem_bytes and len(stem) > 1:
+        stem = stem[:-1]
+    stem = stem.rstrip(" .") or "output_video"
+
+    if stem.split(".", 1)[0].strip().upper() in _WIN_RESERVED_NAMES:
+        stem = f"_{stem}"
+
+    return f"{stem}{ext}"
 
 
 def normalize_url(raw_url: str) -> str:

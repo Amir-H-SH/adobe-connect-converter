@@ -1,3 +1,3 @@
-"""Adobe Connect Downloader & Converter v2.0."""
+"""Adobe Connect Downloader & Converter v2.1."""
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"

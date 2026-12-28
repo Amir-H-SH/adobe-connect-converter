@@ -367,6 +367,64 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
             self.assertIsNotNone(concat)
             self.assertTrue(all(os.path.exists(s.image_path) for s in segs))
 
+    def test_highlighter_over_pencil_preserves_ink_and_reports_slide_progress(self) -> None:
+        from ac_converter.slide_renderer import _extract_whiteboard_text, draw_whiteboard_overlay
+
+        txt, pt = _extract_whiteboard_text('<P><FONT SIZE="22">Formula &amp; Proof</FONT></P><P>Step 2</P>')
+        self.assertEqual(txt, "Formula & Proof\nStep 2")
+        self.assertEqual(pt, 22)
+
+        base = Image.new("RGB", (400, 300), (255, 255, 255))
+        black_pen = {
+            "type": "pencil",
+            "x": 50.0,
+            "y": 145.0,
+            "width": 300.0,
+            "height": 10.0,
+            "strokeCol": 0x000000,
+            "strokeWeight": 14.0,
+            "alpha": 1.0,
+            "pts": [{"x": 0.0, "y": 0.5}, {"x": 1.0, "y": 0.5}],
+        }
+        yellow_hl = {
+            "type": "highlighter",
+            "x": 195.0,
+            "y": 50.0,
+            "width": 10.0,
+            "height": 200.0,
+            "strokeCol": 0xFFFF00,
+            "strokeWeight": 28.0,
+            "alpha": 1.0,  # highlighter auto-clamps to 0.40 alpha
+            "pts": [{"x": 0.5, "y": 0.0}, {"x": 0.5, "y": 1.0}],
+        }
+        out = draw_whiteboard_overlay(base, [black_pen, yellow_hl], (0, 0, 400, 300), (400.0, 300.0), supersample=2)
+        try:
+            # Intersection at (200, 150) must stay dark (yellow 0.4 over black 1.0 -> ~102,102,0),
+            # NOT faded pale yellow over white (~255,255,153)!
+            r, g, b = out.getpixel((200, 150))
+            self.assertLess(r, 130)
+            self.assertLess(g, 130)
+            self.assertLess(b, 20)
+        finally:
+            base.close()
+            out.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf_p = os.path.join(td, "p.pdf")
+            with Image.new("RGB", (320, 180), (255, 255, 255)) as im:
+                im.save(pdf_p, "PDF")
+            progress_events: list[tuple[int, int]] = []
+            segs = [SlideSegment(start_ms=0, end_ms=2000, ct_id="1", page_index=0)]
+            render_slide_timeline(
+                segs,
+                FetchedAssets(pdf_paths={"1": pdf_p}),
+                td,
+                width=320,
+                height=180,
+                progress_fn=lambda d, t: progress_events.append((d, t)),
+            )
+            self.assertEqual(progress_events, [(1, 1)])
+
 
 if __name__ == "__main__":
     unittest.main()

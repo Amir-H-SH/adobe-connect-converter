@@ -289,6 +289,15 @@ class ConversionEngine:
 
                         if fetched.pdf_paths or fetched.presenter_slides:
                             self._set_status(f"Rendering slides: {stem}", 30.0)
+
+                            def _on_slide_prog(done_idx: int, total_segs: int) -> None:
+                                if not self.cancel_event.is_set():
+                                    pct = 30.0 + (done_idx / max(1, total_segs)) * 15.0
+                                    self._set_status(
+                                        f"Rendering slides ({done_idx}/{total_segs}): {stem}",
+                                        pct,
+                                    )
+
                             slides_concat_path = render_slide_timeline(
                                 timeline.slide_segments,
                                 fetched,
@@ -297,6 +306,7 @@ class ConversionEngine:
                                 height=config.height,
                                 cancel_event=self.cancel_event,
                                 log_fn=self.log,
+                                progress_fn=_on_slide_prog,
                             )
                         else:
                             self.log("[-] No presentation assets could be downloaded; proceeding without slides.")
