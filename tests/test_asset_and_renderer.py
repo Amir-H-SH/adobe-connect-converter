@@ -1,15 +1,19 @@
 """Unit tests for asset_fetcher (URL builders, Project.js parsers) and slide_renderer (PDF + PPTX)."""
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from ac_converter.asset_fetcher import (
     build_pdf_candidate_urls,
+    build_presentation_source_urls,
     build_presenter_base_urls,
+    fetch_session_assets,
     parse_presenter_project_js,
 )
 from ac_converter.models import (
@@ -230,6 +234,106 @@ class TestAssetFetcherAndRenderer(unittest.TestCase):
         finally:
             base.close()
             out.close()
+
+    def test_single_layer_presenter_slide_respects_layer_box_and_canvas_aspect(self) -> None:
+        from ac_converter.slide_renderer import render_presenter_slide_with_meta
+
+        with tempfile.TemporaryDirectory() as td:
+            # Small red diagram positioned in bottom-right of a 960x540 (16:9) slide
+            red_img = os.path.join(td, "diagram.png")
+            Image.new("RGB", (120, 80), (240, 20, 20)).save(red_img)
+
+            slide = PresenterSlideAsset(
+                slide_index=0,
+                width=960,
+                height=540,
+                image_paths=[red_img],
+                layer_boxes=[(600, 300, 240, 160)],
+            )
+            canvas, cbox, native = render_presenter_slide_with_meta(slide, width=640, height=360)
+            try:
+                self.assertEqual(cbox, (0, 0, 640, 360))
+                self.assertEqual(native, (960.0, 540.0))
+                # Top-left of the slide must stay white (not stretched red across the whole frame)
+                self.assertEqual(canvas.getpixel((80, 80)), (255, 255, 255))
+                # Bottom-right inside scaled (600,300)->(400,200) box must be red
+                r, g, b = canvas.getpixel((450, 240))
+                self.assertGreater(r, 200)
+                self.assertLess(g, 50)
+                self.assertLess(b, 50)
+            finally:
+                canvas.close()
+
+    def test_pptx_export_follows_download_form_and_deduplicates_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = os.path.join(td, "work")
+            export_dir = os.path.join(td, "exports")
+            buf = io.BytesIO()
+            Image.new("RGB", (320, 180), (200, 210, 255)).save(buf, format="JPEG")
+            sample_jpg = buf.getvalue()
+            fake_pptx_1 = b"PK\x03\x04" + b"PPTX_ONE_CONTENT"
+            fake_pptx_2 = b"PK\x03\x04" + b"PPTX_TWO_CONTENT"
+
+            proj_js = (
+                "var projectdata = {dy256: {de: 960, df: 540, "
+                "pxi_:[{ca:10018,bu:960,bv:540,ip_:'slide1.jpg'}],"
+                "bg_:{ny_1:{bk:[{bl:3,bt:0,ca:10018,cb:[1,1,0,0,0,0]}]}}}};"
+            ).encode("utf-8")
+
+            def _fake_http_get(url: str, session_token: str = "", timeout: int = 30, cancel_event=None, cookie_jar=None) -> bytes:
+                if "Project.js" in url:
+                    return proj_js
+                if "slide1.jpg" in url:
+                    return sample_jpg
+                if "/system/download" in url and "p_one" in url:
+                    return b'<html><body><form id="downloadForm" action="/_a7/p_one/output/slides.zip"></form></body></html>'
+                if "/_a7/p_one/output/slides.zip" in url:
+                    return fake_pptx_1
+                if "/_a7/p_two/source/" in url:
+                    return fake_pptx_2
+                raise OSError(f"404 for {url}")
+
+            meta = SessionMeta(
+                raw_url="https://uni.ac.ir/p1/",
+                page_url="https://uni.ac.ir/p1/",
+                host="uni.ac.ir",
+                rtmp=RTMPEndpoint(host="uni.ac.ir"),
+                session_token="sess1",
+            )
+            contents = {
+                "8": ContentAsset(
+                    ct_id="8",
+                    name="slides.pptx",
+                    content_type="producer-hybrid",
+                    playback_file_html="/_a7/p_one/default/viewer.swf",
+                    download_url="/system/download?download-url=/_a7/p_one_wrapped/&name=slides.pptx",
+                ),
+                "9": ContentAsset(
+                    ct_id="9",
+                    name="slides.pptx",
+                    content_type="producer-hybrid",
+                    playback_file_html="/_a7/p_two/default/viewer.swf",
+                    download_url="/system/download?download-url=/_a7/p_two/source/&name=slides.pptx",
+                ),
+            }
+            self.assertTrue(build_presentation_source_urls(contents["9"], meta))
+
+            with patch("ac_converter.asset_fetcher._http_get_bytes", side_effect=_fake_http_get):
+                fetched = fetch_session_assets(
+                    contents,
+                    meta,
+                    work_dir,
+                    needed_pages_by_ct={"8": {0}, "9": {0}},
+                    export_dir=export_dir,
+                )
+
+            exported_names = [os.path.basename(p) for p in fetched.exported_files]
+            self.assertEqual(exported_names, ["slides.pptx", "slides_2.pptx"])
+            with open(os.path.join(export_dir, "slides.pptx"), "rb") as f1, open(
+                os.path.join(export_dir, "slides_2.pptx"), "rb"
+            ) as f2:
+                self.assertEqual(f1.read(), fake_pptx_1)
+                self.assertEqual(f2.read(), fake_pptx_2)
 
 
 if __name__ == "__main__":

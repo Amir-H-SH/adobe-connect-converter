@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 import re
 import shutil
-import ssl
 import threading
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Callable
 
 from .models import ContentAsset, FetchedAssets, PresenterSlideAsset, SessionMeta
-from .url_parser import sanitize_filename
+from .url_parser import open_url_with_session, sanitize_filename
 
 PDF_MAGIC = b"%PDF-"
+PPT_OOXML_MAGIC = b"PK\x03\x04"
+PPT_OLE2_MAGIC = b"\xd0\xcf\x11\xe0"
+PPT_MAGICS = (PPT_OOXML_MAGIC, PPT_OLE2_MAGIC)
 IMAGE_MAGICS = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"RIFF")
 IGNORED_PRESENTER_IMAGES = {
     "slidetemp.png",
@@ -33,41 +34,24 @@ class AssetFetchCancelledError(Exception):
     """Raised when the user cancels an asset download."""
 
 
-def _make_ssl_context(verify: bool = True) -> ssl.SSLContext:
-    if verify:
-        return ssl.create_default_context()
-    return ssl._create_unverified_context()
-
-
 def _http_get_bytes(
     url: str,
     session_token: str = "",
     timeout: int = 30,
     cancel_event: threading.Event | None = None,
+    cookie_jar: http.cookiejar.CookieJar | None = None,
 ) -> bytes:
-    """Download raw bytes from an HTTPS URL with Adobe Connect session cookie support."""
+    """Download raw bytes from an HTTPS URL with Adobe Connect session cookie & SSL fallback support."""
     if cancel_event and cancel_event.is_set():
         raise AssetFetchCancelledError("Cancelled by user.")
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept": "*/*",
-    }
-    if session_token:
-        headers["Cookie"] = f"BREEZESESSION={session_token}"
-
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        resp = urllib.request.urlopen(req, timeout=timeout, context=_make_ssl_context(True))
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, ssl.SSLCertVerificationError):
-            resp = urllib.request.urlopen(req, timeout=timeout, context=_make_ssl_context(False))
-        else:
-            raise
-
+    resp = open_url_with_session(
+        url,
+        session_token=session_token,
+        headers={"Accept": "*/*"},
+        timeout=timeout,
+        cookie_jar=cookie_jar,
+    )
     with resp:
         chunks: list[bytes] = []
         while True:
@@ -187,6 +171,109 @@ def build_pdf_candidate_urls(asset: ContentAsset, meta: SessionMeta) -> list[str
         candidates.append(_with_auth_query(dl, meta))
 
     return list(dict.fromkeys(candidates))
+
+
+def build_presentation_source_urls(asset: ContentAsset, meta: SessionMeta) -> list[str]:
+    """
+    Return prioritized HTTPS URLs to fetch an original uploaded PowerPoint (.pptx / .ppt).
+    Tries direct `/source/<filename>` and `/source/?download=true` first, then `download_url`.
+    """
+    base = f"https://{meta.host}"
+    candidates: list[str] = []
+
+    source_dir, file_name = _extract_source_dir_and_name(asset)
+    if source_dir:
+        encoded_name = urllib.parse.quote(file_name) if file_name else ""
+        for dir_variant in (source_dir, _strip_account_prefix(source_dir)):
+            if encoded_name:
+                candidates.append(
+                    _with_auth_query(f"{base}{dir_variant}{encoded_name}", meta, [("download", "true")])
+                )
+            candidates.append(
+                _with_auth_query(f"{base}{dir_variant}", meta, [("download", "true")])
+            )
+
+    if asset.download_url:
+        dl = asset.download_url.strip()
+        if not dl.startswith("http"):
+            dl = f"{base}{'' if dl.startswith('/') else '/'}{dl}"
+        candidates.append(_with_auth_query(dl, meta))
+
+    return list(dict.fromkeys(candidates))
+
+
+def _unique_export_path(
+    export_dir: str,
+    raw_name: str,
+    fallback_stem: str,
+    valid_exts: tuple[str, ...],
+    preferred_ext: str,
+) -> str:
+    """Build a non-colliding file path in `export_dir` preserving valid extensions."""
+    os.makedirs(export_dir, exist_ok=True)
+    cleaned = sanitize_filename(raw_name or fallback_stem)
+    if cleaned.lower().endswith(valid_exts):
+        stem, ext = os.path.splitext(cleaned)
+    else:
+        stem, ext = cleaned, preferred_ext
+    stem = stem.strip(" .") or fallback_stem
+
+    cand = os.path.join(export_dir, f"{stem}{ext}")
+    if not os.path.exists(cand):
+        return cand
+    suffix = 2
+    while True:
+        cand = os.path.join(export_dir, f"{stem}_{suffix}{ext}")
+        if not os.path.exists(cand):
+            return cand
+        suffix += 1
+
+
+def _download_binary_with_form_follow(
+    candidate_urls: list[str],
+    magic_prefixes: tuple[bytes, ...],
+    meta: SessionMeta,
+    cancel_event: threading.Event | None = None,
+) -> bytes | None:
+    """
+    Try candidate URLs in order, automatically following Adobe Connect `/system/download`
+    HTML `downloadForm` auto-submit wrappers until a file matching `magic_prefixes` is returned.
+    """
+    base = f"https://{meta.host}"
+    cj = http.cookiejar.CookieJar()
+
+    for url in candidate_urls:
+        try:
+            data = _http_get_bytes(
+                url,
+                session_token=meta.session_token,
+                cancel_event=cancel_event,
+                cookie_jar=cj,
+            )
+            if any(data.startswith(sig) for sig in magic_prefixes):
+                return data
+
+            if b"downloadForm" in data:
+                html_txt = data.decode("utf-8", errors="ignore")
+                m_act = FORM_ACTION_RE.search(html_txt)
+                if m_act:
+                    act = m_act.group(1).strip()
+                    if not act.startswith("http"):
+                        act = f"{base}{'' if act.startswith('/') else '/'}{act}"
+                    act_url = _with_auth_query(act, meta, [("download", "true")])
+                    data2 = _http_get_bytes(
+                        act_url,
+                        session_token=meta.session_token,
+                        cancel_event=cancel_event,
+                        cookie_jar=cj,
+                    )
+                    if any(data2.startswith(sig) for sig in magic_prefixes):
+                        return data2
+        except AssetFetchCancelledError:
+            raise
+        except Exception:
+            continue
+    return None
 
 
 def build_presenter_base_urls(asset: ContentAsset, meta: SessionMeta) -> list[str]:
@@ -538,10 +625,30 @@ def fetch_pdf_asset(
 ) -> str | None:
     """Download a PDF presentation asset and optionally copy it to export_dir."""
     os.makedirs(assets_dir, exist_ok=True)
-    dest_path = os.path.join(assets_dir, f"ct_{asset.ct_id}.pdf")
-    base = f"https://{meta.host}"
+    safe_ct = re.sub(r"[^A-Za-z0-9_.-]", "_", str(asset.ct_id))
+    dest_path = os.path.join(assets_dir, f"ct_{safe_ct}.pdf")
 
-    def _save_pdf(data: bytes) -> str:
+    if os.path.isfile(dest_path) and os.path.getsize(dest_path) > len(PDF_MAGIC):
+        try:
+            with open(dest_path, "rb") as existing_f:
+                if existing_f.read(len(PDF_MAGIC)) == PDF_MAGIC:
+                    asset.local_source_path = dest_path
+                    if export_dir:
+                        dst_exp = _unique_export_path(
+                            export_dir, asset.name, f"document_{safe_ct}", (".pdf",), ".pdf"
+                        )
+                        shutil.copy2(dest_path, dst_exp)
+                    return dest_path
+        except OSError:
+            pass
+
+    data = _download_binary_with_form_follow(
+        build_pdf_candidate_urls(asset, meta),
+        (PDF_MAGIC,),
+        meta,
+        cancel_event=cancel_event,
+    )
+    if data is not None:
         with open(dest_path, "wb") as f:
             f.write(data)
         asset.local_source_path = dest_path
@@ -549,37 +656,11 @@ def fetch_pdf_asset(
         if log_fn:
             log_fn(f"[+] Downloaded PDF '{asset.name or asset.ct_id}' ({size_mb:.2f} MB)")
         if export_dir:
-            os.makedirs(export_dir, exist_ok=True)
-            nice_name = sanitize_filename(asset.name or f"document_{asset.ct_id}")
-            if not nice_name.lower().endswith(".pdf"):
-                nice_name += ".pdf"
-            shutil.copy2(dest_path, os.path.join(export_dir, nice_name))
+            dst_exp = _unique_export_path(
+                export_dir, asset.name, f"document_{safe_ct}", (".pdf",), ".pdf"
+            )
+            shutil.copy2(dest_path, dst_exp)
         return dest_path
-
-    for url in build_pdf_candidate_urls(asset, meta):
-        try:
-            data = _http_get_bytes(url, session_token=meta.session_token, cancel_event=cancel_event)
-            if data.startswith(PDF_MAGIC):
-                return _save_pdf(data)
-
-            # Follow Adobe Connect `/system/download` HTML auto-submit form if encountered
-            if b"downloadForm" in data:
-                html_txt = data.decode("utf-8", errors="ignore")
-                m_act = FORM_ACTION_RE.search(html_txt)
-                if m_act:
-                    act = m_act.group(1).strip()
-                    if not act.startswith("http"):
-                        act = f"{base}{'' if act.startswith('/') else '/'}{act}"
-                    act_url = _with_auth_query(act, meta, [("download", "true")])
-                    data2 = _http_get_bytes(
-                        act_url, session_token=meta.session_token, cancel_event=cancel_event
-                    )
-                    if data2.startswith(PDF_MAGIC):
-                        return _save_pdf(data2)
-        except AssetFetchCancelledError:
-            raise
-        except Exception:
-            continue
 
     if log_fn:
         log_fn(f"[-] Could not download PDF asset ctID={asset.ct_id} ('{asset.name}').")
@@ -596,9 +677,11 @@ def fetch_presenter_hybrid_asset(
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[int, PresenterSlideAsset]:
     """Download Project.js and required slide images for a producer-hybrid PPTX."""
-    ct_dir = os.path.join(assets_dir, f"ct_{asset.ct_id}")
+    safe_ct = re.sub(r"[^A-Za-z0-9_.-]", "_", str(asset.ct_id))
+    ct_dir = os.path.join(assets_dir, f"ct_{safe_ct}")
     res_dir = os.path.join(ct_dir, "resources")
     os.makedirs(res_dir, exist_ok=True)
+    cj = http.cookiejar.CookieJar()
 
     project_js_text = ""
     working_base = ""
@@ -610,7 +693,10 @@ def fetch_presenter_hybrid_asset(
         ):
             try:
                 raw = _http_get_bytes(
-                    proj_url, session_token=meta.session_token, cancel_event=cancel_event
+                    proj_url,
+                    session_token=meta.session_token,
+                    cancel_event=cancel_event,
+                    cookie_jar=cj,
                 )
                 text = raw.decode("utf-8", errors="ignore")
                 if "pxi_" in text or "projectdata" in text or "ha/" in text or "Slide" in text:
@@ -650,14 +736,25 @@ def fetch_presenter_hybrid_asset(
         local_paths: list[str] = []
         boxes: list[tuple[int, int, int, int] | None] = []
         for fn, box in layers:
-            local_img = os.path.join(res_dir, fn)
+            safe_fn = sanitize_filename(os.path.basename(fn))
+            if not safe_fn or safe_fn == "output_video":
+                continue
+            ext_orig = os.path.splitext(fn)[1]
+            if ext_orig and not safe_fn.lower().endswith(ext_orig.lower()):
+                safe_fn += ext_orig
+            local_img = os.path.join(res_dir, safe_fn)
             if not os.path.exists(local_img):
+                rel_res = fn.lstrip("/")
                 img_url = _with_auth_query(
-                    f"{working_base}data/resources/ha/{urllib.parse.quote(fn)}", meta
+                    f"{working_base}data/resources/ha/{urllib.parse.quote(os.path.basename(rel_res))}",
+                    meta,
                 )
                 try:
                     raw_img = _http_get_bytes(
-                        img_url, session_token=meta.session_token, cancel_event=cancel_event
+                        img_url,
+                        session_token=meta.session_token,
+                        cancel_event=cancel_event,
+                        cookie_jar=cj,
                     )
                     if any(raw_img.startswith(sig) for sig in IMAGE_MAGICS):
                         with open(local_img, "wb") as imf:
@@ -679,26 +776,24 @@ def fetch_presenter_hybrid_asset(
                 layer_boxes=boxes,
             )
 
-    if export_dir and asset.download_url:
-        try:
-            base = f"https://{meta.host}"
-            dl = asset.download_url
-            if not dl.startswith("http"):
-                dl = f"{base}{'' if dl.startswith('/') else '/'}{dl}"
-            raw_pptx = _http_get_bytes(
-                _with_auth_query(dl, meta), session_token=meta.session_token, cancel_event=cancel_event
+    if export_dir and (asset.download_url or asset.content_output_path):
+        raw_ppt = _download_binary_with_form_follow(
+            build_presentation_source_urls(asset, meta),
+            PPT_MAGICS,
+            meta,
+            cancel_event=cancel_event,
+        )
+        if raw_ppt is not None:
+            pref_ext = ".ppt" if raw_ppt.startswith(PPT_OLE2_MAGIC) else ".pptx"
+            dst_ppt = _unique_export_path(
+                export_dir,
+                asset.name,
+                f"presentation_{safe_ct}",
+                (".pptx", ".ppt", ".ppsx", ".pps", ".pptm"),
+                pref_ext,
             )
-            if raw_pptx.startswith(b"PK\x03\x04"):
-                os.makedirs(export_dir, exist_ok=True)
-                nice_name = sanitize_filename(asset.name or f"presentation_{asset.ct_id}")
-                if not nice_name.lower().endswith(".pptx"):
-                    nice_name += ".pptx"
-                with open(os.path.join(export_dir, nice_name), "wb") as pf:
-                    pf.write(raw_pptx)
-        except AssetFetchCancelledError:
-            raise
-        except Exception:
-            pass
+            with open(dst_ppt, "wb") as pf:
+                pf.write(raw_ppt)
 
     return out_slides
 

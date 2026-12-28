@@ -9,8 +9,9 @@ from unittest.mock import patch
 from PIL import Image
 
 from ac_converter.cli import build_arg_parser, run_cli
+from ac_converter.downloader_rtmp import RTMPError
 from ac_converter.engine import ConversionEngine, derive_name_from_url
-from ac_converter.models import FetchedAssets, JobConfig
+from ac_converter.models import FetchedAssets, JobConfig, RTMPEndpoint, RTMPSDownloadResult, SessionMeta
 
 
 class TestEngineAndCLI(unittest.TestCase):
@@ -22,6 +23,14 @@ class TestEngineAndCLI(unittest.TestCase):
         self.assertEqual(
             derive_name_from_url("https://example.com/room123/output/meeting.zip?download=zip"),
             "room123",
+        )
+        self.assertEqual(
+            derive_name_from_url("https://example.com/system/get-player?urlPath=/pqlz7mmoj417/&session=abc"),
+            "pqlz7mmoj417",
+        )
+        self.assertEqual(
+            derive_name_from_url("https://example.com/_a7/pqlz7mmoj417/output/index.htm?session=abc"),
+            "pqlz7mmoj417",
         )
 
     def test_cli_arg_parser_defaults_and_flags(self) -> None:
@@ -175,6 +184,126 @@ class TestEngineAndCLI(unittest.TestCase):
 
         d = get_default_output_dir()
         self.assertEqual(os.path.basename(d), DEFAULT_OUTPUT_FOLDER_NAME)
+
+    def test_auto_mode_prefers_rtmps_and_falls_back_to_zip_on_rtmp_error(self) -> None:
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir)
+
+            def _fake_rtmps_ok(raw_url, work_dir, **kwargs):
+                with open(os.path.join(work_dir, "cameraVoip_0_1.flv"), "wb") as f:
+                    f.write(b"FLV" + b"\x00" * 2048)
+                ms_path = os.path.join(work_dir, "mainstream.json")
+                with open(ms_path, "w", encoding="utf-8") as f:
+                    json.dump([{"time_ms": 0, "values": ["onMetaData", {"duration": 10.0}]}], f)
+                man_path = os.path.join(work_dir, "manifest.json")
+                meta = SessionMeta(
+                    raw_url=raw_url,
+                    page_url=raw_url,
+                    host="uni.ac.ir",
+                    rtmp=RTMPEndpoint(host="uni.ac.ir"),
+                )
+                with open(man_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "meta": meta.to_dict(),
+                            "media_streams": [{"stem": "cameraVoip_0_1", "stream_type": "cameraVoip", "start_ms": 0}],
+                        },
+                        f,
+                    )
+                return RTMPSDownloadResult(
+                    work_dir=work_dir, meta=meta, mainstream_json=ms_path, manifest_json=man_path
+                )
+
+            def _fake_render(**kwargs):
+                with open(kwargs["output_filepath"], "wb") as out_f:
+                    out_f.write(b"\x00" * 512)
+                return True
+
+            # 1) When RTMPS succeeds, Auto mode must NOT touch download_zip_archive
+            with (
+                patch("ac_converter.engine.fetch_page_title", return_value="Lecture_RTMPS"),
+                patch("ac_converter.engine.download_recording_via_rtmps", side_effect=_fake_rtmps_ok) as mock_rtmp,
+                patch("ac_converter.engine.download_zip_archive") as mock_zip,
+                patch("ac_converter.engine.probe_media", return_value=(True, False, 10.0)),
+                patch("ac_converter.engine.render_session", side_effect=_fake_render),
+            ):
+                engine = ConversionEngine(log_fn=lambda _m: None)
+                res1 = engine.process_url("https://uni.ac.ir/p1/?session=s", JobConfig(output_dir=out_dir))
+                self.assertEqual(res1.status, "ok")
+                mock_rtmp.assert_called_once()
+                mock_zip.assert_not_called()
+
+            # 2) When RTMPS fails (e.g. port 2443 blocked), Auto mode falls back to HTTP ZIP
+            def _fake_zip_dl(_url, dest_path, **kwargs):
+                with zipfile.ZipFile(dest_path, "w") as zf:
+                    zf.writestr("mainstream.xml", '<root><Message time="0">streamAdded cameraVoip_0_1</Message></root>')
+                    zf.writestr("cameraVoip_0_1.flv", b"FLV" + b"\x00" * 2048)
+                return dest_path
+
+            with (
+                patch("ac_converter.engine.fetch_page_title", return_value="Lecture_ZIP_Fallback"),
+                patch("ac_converter.engine.download_recording_via_rtmps", side_effect=RTMPError("port 2443 blocked")),
+                patch("ac_converter.engine.download_zip_archive", side_effect=_fake_zip_dl) as mock_zip2,
+                patch("ac_converter.engine.probe_media", return_value=(True, False, 10.0)),
+                patch("ac_converter.engine.render_session", side_effect=_fake_render),
+            ):
+                engine2 = ConversionEngine(log_fn=lambda _m: None)
+                res2 = engine2.process_url("https://uni.ac.ir/p2/?session=s", JobConfig(output_dir=out_dir))
+                self.assertEqual(res2.status, "ok")
+                mock_zip2.assert_called_once()
+                self.assertTrue(os.path.exists(os.path.join(out_dir, "Lecture_ZIP_Fallback.mp4")))
+
+    def test_batch_urls_with_identical_auto_titles_do_not_collide(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir)
+
+            def _fake_rtmps(raw_url, work_dir, **kwargs):
+                with open(os.path.join(work_dir, "cameraVoip_0_1.flv"), "wb") as f:
+                    f.write(b"FLV" + b"\x00" * 2048)
+                ms_path = os.path.join(work_dir, "mainstream.json")
+                with open(ms_path, "w", encoding="utf-8") as f:
+                    json.dump([{"time_ms": 0, "values": ["onMetaData", {"duration": 10.0}]}], f)
+                man_path = os.path.join(work_dir, "manifest.json")
+                meta = SessionMeta(
+                    raw_url=raw_url,
+                    page_url=raw_url,
+                    host="uni.ac.ir",
+                    rtmp=RTMPEndpoint(host="uni.ac.ir"),
+                )
+                with open(man_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "meta": meta.to_dict(),
+                            "media_streams": [{"stem": "cameraVoip_0_1", "stream_type": "cameraVoip", "start_ms": 0}],
+                        },
+                        f,
+                    )
+                return RTMPSDownloadResult(
+                    work_dir=work_dir, meta=meta, mainstream_json=ms_path, manifest_json=man_path
+                )
+
+            def _fake_render(**kwargs):
+                with open(kwargs["output_filepath"], "wb") as out_f:
+                    out_f.write(b"\x00" * 512)
+                return True
+
+            with (
+                patch("ac_converter.engine.fetch_page_title", return_value="فیزیک ۱"),
+                patch("ac_converter.engine.download_recording_via_rtmps", side_effect=_fake_rtmps),
+                patch("ac_converter.engine.probe_media", return_value=(True, False, 10.0)),
+                patch("ac_converter.engine.render_session", side_effect=_fake_render),
+            ):
+                engine = ConversionEngine(log_fn=lambda _m: None)
+                r1 = engine.process_url("https://uni.ac.ir/p_week1/?session=s", JobConfig(output_dir=out_dir))
+                r2 = engine.process_url("https://uni.ac.ir/p_week2/?session=s", JobConfig(output_dir=out_dir))
+                self.assertEqual(r1.status, "ok")
+                self.assertEqual(r2.status, "ok")
+                self.assertEqual(os.path.basename(r1.output_path), "فیزیک ۱.mp4")
+                self.assertEqual(os.path.basename(r2.output_path), "فیزیک ۱_2.mp4")
 
 
 if __name__ == "__main__":

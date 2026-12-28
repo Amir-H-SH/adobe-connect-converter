@@ -56,8 +56,8 @@ No Python or FFmpeg installation required—download **`AdobeConnectConverter.ex
 - **Format:** Choose **MP4 (Video + Audio)** or **MP3 (Audio Only)**.
 - **Quality:** `720p (1280x720)` (fast, compact) or `1080p (1920x1080)` (sharper small text/diagrams).
 - **Mode:**
-  - `Auto (ZIP -> RTMPS)` — Tries HTTP ZIP download first; automatically switches to RTMPS streaming (port `2443`) if ZIP downloads are disabled.
-  - `RTMPS Direct` — Connects straight to the media server *(recommended for Adobe Connect 11+ and classes with PDF/PPTX/Whiteboard)*.
+  - `Auto (RTMPS -> ZIP)` — Connects via RTMPS streaming (port `2443`) first for full PDF/PPTX slides & whiteboard; automatically falls back to HTTP ZIP download if RTMPS is unreachable.
+  - `RTMPS Direct` — Connects straight to the media server without ZIP fallback.
   - `ZIP Direct` — Only attempts direct `meeting.zip` download.
 - **Save original PDF/PPTX slides alongside output:** Copies the original lecture PDF/PPTX files alongside the video.
 - **Delete temp ZIP after conversion:** Automatically cleans up temporary `.zip` files downloaded in ZIP mode.
@@ -175,7 +175,7 @@ adobe-connect-converter/
 │   └── ui/app.py                  # Desktop GUI (Tkinter + sv_ttk + Drag & Drop + Win High-DPI)
 ├── .github/workflows/release.yml  # Automated CI tests & Windows EXE release builds
 ├── scripts/build_exe.py           # Standalone PyInstaller build script
-└── tests/                         # Unit & local-socket integration test suite (42 tests)
+└── tests/                         # Unit & local-socket integration test suite (53 tests)
 ```
 
 ---

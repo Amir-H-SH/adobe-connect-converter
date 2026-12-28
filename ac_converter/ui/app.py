@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+from collections.abc import Iterable
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
@@ -45,7 +46,7 @@ QUALITY_PRESETS: dict[str, tuple[int, int]] = {
 }
 
 MODE_MAP: dict[str, str] = {
-    "Auto (ZIP -> RTMPS)": "auto",
+    "Auto (RTMPS -> ZIP)": "auto",
     "RTMPS Direct": "rtmps",
     "ZIP Direct": "zip",
 }
@@ -109,6 +110,18 @@ class QueueItem:
     output_name: str
     status: str = "Pending"
     auto_named: bool = False
+
+
+def resolve_unique_queue_name(existing_names: Iterable[str], base_name: str) -> str:
+    """Return a sanitized filename stem guaranteed not to collide (case-insensitively) with `existing_names`."""
+    lower_set = {n.lower() for n in existing_names}
+    cand = sanitize_filename(base_name)
+    if cand.lower() not in lower_set:
+        return cand
+    suffix = 2
+    while f"{cand}_{suffix}".lower() in lower_set:
+        suffix += 1
+    return f"{cand}_{suffix}"
 
 
 def classify_target(raw_target: str) -> tuple[str, str]:
@@ -294,6 +307,7 @@ class AdobeConnectConverterApp:
         self._window_icon_ref = None
         self._apply_window_icon()
         self._queues: dict[str, list[QueueItem]] = {TAB_URL: [], TAB_LOCAL: []}
+        self._name_lock = threading.Lock()
         self._active_run_tab: str | None = None
         self._active_menu: tk.Menu | None = None
         self._ui_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -308,7 +322,7 @@ class AdobeConnectConverterApp:
         self.output_dir_var = tk.StringVar(value=get_default_output_dir())
         self.format_var = tk.StringVar(value="MP4 (Video + Audio)")
         self.quality_var = tk.StringVar(value="720p (1280x720)")
-        self.mode_var = tk.StringVar(value="Auto (ZIP -> RTMPS)")
+        self.mode_var = tk.StringVar(value="Auto (RTMPS -> ZIP)")
         self.export_slides_var = tk.BooleanVar(value=True)
         self.delete_zip_var = tk.BooleanVar(value=True)
         self.overwrite_var = tk.BooleanVar(value=False)
@@ -526,9 +540,10 @@ class AdobeConnectConverterApp:
         self.url_entry.bind("<Return>", lambda _e: self._add_url_item())
         self._attach_context_menu(self.url_entry)
 
-        ttk.Button(row1, text="Add to Queue", style="Compact.TButton", command=self._add_url_item).pack(
-            side=tk.LEFT
+        self.add_url_btn = ttk.Button(
+            row1, text="Add to Queue", style="Compact.TButton", command=self._add_url_item
         )
+        self.add_url_btn.pack(side=tk.LEFT)
 
         tree_wrap = ttk.Frame(parent)
         tree_wrap.grid(row=1, column=0, sticky="nsew")
@@ -561,12 +576,14 @@ class AdobeConnectConverterApp:
         row1 = ttk.Frame(parent)
         row1.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
-        ttk.Button(row1, text="Add ZIP File(s)", style="Compact.TButton", command=self._browse_zip_files).pack(
-            side=tk.LEFT, padx=(0, 6)
+        self.add_zip_btn = ttk.Button(
+            row1, text="Add ZIP File(s)", style="Compact.TButton", command=self._browse_zip_files
         )
-        ttk.Button(row1, text="Add Session Folder", style="Compact.TButton", command=self._browse_work_dir).pack(
-            side=tk.LEFT, padx=(0, 10)
+        self.add_zip_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.add_dir_btn = ttk.Button(
+            row1, text="Add Session Folder", style="Compact.TButton", command=self._browse_work_dir
         )
+        self.add_dir_btn.pack(side=tk.LEFT, padx=(0, 10))
         if HAS_DND:
             ttk.Label(row1, text="Tip: Drag & drop .zip files or folders below").pack(side=tk.LEFT)
 
@@ -696,9 +713,9 @@ class AdobeConnectConverterApp:
             ),
             (
                 "2. Choosing Download Mode\n",
-                "• Auto (ZIP -> RTMPS): Tries fast ZIP download first; automatically switches to RTMPS\n"
-                "  streaming (port 2443) if the server blocks ZIP downloads.\n"
-                "• RTMPS Direct: Connects straight to the media server (fastest for Adobe Connect 11+).\n"
+                "• Auto (RTMPS -> ZIP): Connects via RTMPS first (port 2443) for full PDF/PPTX slides &\n"
+                "  whiteboard; automatically switches to HTTP ZIP if RTMPS streaming is unreachable.\n"
+                "• RTMPS Direct: Only uses RTMPS media streaming (no ZIP fallback).\n"
                 "• ZIP Direct: Only attempts HTTP meeting.zip download.\n\n",
             ),
             (
@@ -927,18 +944,12 @@ class AdobeConnectConverterApp:
         return self.url_tree if tab == TAB_URL else self.local_tree
 
     def _unique_name(self, tab: str, base_name: str, skip_item: QueueItem | None = None) -> str:
-        existing = {
-            it.output_name.lower()
+        existing = [
+            it.output_name
             for it in self._queues[tab]
             if it is not skip_item
-        }
-        cand = sanitize_filename(base_name)
-        if cand.lower() not in existing:
-            return cand
-        suffix = 2
-        while f"{cand}_{suffix}".lower() in existing:
-            suffix += 1
-        return f"{cand}_{suffix}"
+        ]
+        return resolve_unique_queue_name(existing, base_name)
 
     def _refresh_tree(self, tab: str) -> None:
         tree = self._tree_for_tab(tab)
@@ -964,6 +975,8 @@ class AdobeConnectConverterApp:
         threading.Thread(target=_task, daemon=True).start()
 
     def _enqueue_target(self, tab: str, raw_target: str, custom_name: str = "") -> bool:
+        if self._is_running:
+            return False
         cleaned = raw_target.strip()
         if not cleaned:
             return False
@@ -976,10 +989,10 @@ class AdobeConnectConverterApp:
 
         auto_named = (kind == "url") and not custom_name.strip()
         base_name = custom_name.strip() if custom_name.strip() else default_name
-        out_name = self._unique_name(tab, base_name)
-
-        item = QueueItem(source=cleaned, kind=kind, output_name=out_name, auto_named=auto_named)
-        self._queues[tab].append(item)
+        with self._name_lock:
+            out_name = self._unique_name(tab, base_name)
+            item = QueueItem(source=cleaned, kind=kind, output_name=out_name, auto_named=auto_named)
+            self._queues[tab].append(item)
         self._refresh_tree(tab)
 
         if auto_named:
@@ -987,6 +1000,8 @@ class AdobeConnectConverterApp:
         return True
 
     def _add_url_item(self) -> None:
+        if self._is_running:
+            return
         raw = self.url_var.get().strip()
         if not raw:
             messagebox.showinfo("Missing URL", "Paste an Adobe Connect recording URL (with ?session=...) first.")
@@ -996,6 +1011,8 @@ class AdobeConnectConverterApp:
             self.custom_name_var.set("")
 
     def _browse_zip_files(self) -> None:
+        if self._is_running:
+            return
         paths = filedialog.askopenfilenames(
             title="Select Adobe Connect ZIP Archive(s)",
             filetypes=[("ZIP archives", "*.zip"), ("All files", "*.*")],
@@ -1004,11 +1021,15 @@ class AdobeConnectConverterApp:
             self._enqueue_target(TAB_LOCAL, p)
 
     def _browse_work_dir(self) -> None:
+        if self._is_running:
+            return
         folder = filedialog.askdirectory(title="Select Extracted / Downloaded Session Folder")
         if folder:
             self._enqueue_target(TAB_LOCAL, folder)
 
     def _on_drop_files(self, event: tk.Event) -> None:
+        if self._is_running:
+            return
         for p in parse_dropped_paths(getattr(event, "data", "")):
             self._enqueue_target(TAB_LOCAL, p)
 
@@ -1031,8 +1052,9 @@ class AdobeConnectConverterApp:
             parent=self.root,
         )
         if new_name and new_name.strip():
-            item.output_name = self._unique_name(tab, new_name.strip(), skip_item=item)
-            item.auto_named = False
+            with self._name_lock:
+                item.output_name = self._unique_name(tab, new_name.strip(), skip_item=item)
+                item.auto_named = False
             self._refresh_tree(tab)
 
     def _remove_selected(self, tab: str) -> None:
@@ -1042,16 +1064,18 @@ class AdobeConnectConverterApp:
         sel = [int(i) for i in tree.selection()]
         if not sel:
             return
-        items = self._queues[tab]
-        for idx in sorted(sel, reverse=True):
-            if 0 <= idx < len(items):
-                del items[idx]
+        with self._name_lock:
+            items = self._queues[tab]
+            for idx in sorted(sel, reverse=True):
+                if 0 <= idx < len(items):
+                    del items[idx]
         self._refresh_tree(tab)
 
     def _clear_queue(self, tab: str) -> None:
         if self._is_running:
             return
-        self._queues[tab].clear()
+        with self._name_lock:
+            self._queues[tab].clear()
         self._refresh_tree(tab)
 
     def _browse_output_dir(self) -> None:
@@ -1089,6 +1113,11 @@ class AdobeConnectConverterApp:
 
         if running:
             for w in (
+                self.name_entry,
+                self.url_entry,
+                self.add_url_btn,
+                self.add_zip_btn,
+                self.add_dir_btn,
                 self.out_entry,
                 self.browse_out_btn,
                 self.open_out_btn,
@@ -1101,9 +1130,17 @@ class AdobeConnectConverterApp:
             ):
                 w.configure(state=tk.DISABLED)
         else:
-            self.out_entry.configure(state=tk.NORMAL)
-            self.browse_out_btn.configure(state=tk.NORMAL)
-            self.open_out_btn.configure(state=tk.NORMAL)
+            for w in (
+                self.name_entry,
+                self.url_entry,
+                self.add_url_btn,
+                self.add_zip_btn,
+                self.add_dir_btn,
+                self.out_entry,
+                self.browse_out_btn,
+                self.open_out_btn,
+            ):
+                w.configure(state=tk.NORMAL)
             self.fmt_combo.configure(state="readonly")
             self.mode_combo.configure(state="readonly")
             self.delete_zip_chk.configure(state=tk.NORMAL)
@@ -1185,13 +1222,21 @@ class AdobeConnectConverterApp:
                     continue
 
                 # If user clicked Start immediately before background title lookup finished,
-                # resolve the real page title right before starting so the file gets the class name.
-                effective_name = item.output_name
-                if item.kind == "url" and item.auto_named:
+                # resolve and deduplicate the real page title atomically under _name_lock.
+                with self._name_lock:
+                    need_title_fetch = item.kind == "url" and item.auto_named
+                    effective_name = item.output_name
+
+                if need_title_fetch:
                     fetched_title = fetch_page_title(item.source)
-                    if fetched_title:
-                        effective_name = fetched_title
-                        self._ui_queue.put(("auto_title", (item, fetched_title)))
+                    with self._name_lock:
+                        if item.auto_named:
+                            if fetched_title:
+                                item.output_name = self._unique_name(
+                                    tab, fetched_title, skip_item=item
+                                )
+                            item.auto_named = False
+                        effective_name = item.output_name
 
                 self._ui_queue.put(("row_status", (tab, idx, "Running")))
                 self._ui_queue.put(("log", "=" * 60))
@@ -1253,13 +1298,19 @@ class AdobeConnectConverterApp:
                     self._append_log(str(payload))
                 elif kind == "auto_title":
                     item_obj, new_title = payload  # type: ignore[misc]
-                    if (
-                        isinstance(item_obj, QueueItem)
-                        and item_obj.auto_named
-                        and item_obj in self._queues[TAB_URL]
-                    ):
-                        item_obj.output_name = self._unique_name(TAB_URL, str(new_title), skip_item=item_obj)
-                        item_obj.auto_named = False
+                    updated = False
+                    with self._name_lock:
+                        if (
+                            isinstance(item_obj, QueueItem)
+                            and item_obj.auto_named
+                            and item_obj in self._queues[TAB_URL]
+                        ):
+                            item_obj.output_name = self._unique_name(
+                                TAB_URL, str(new_title), skip_item=item_obj
+                            )
+                            item_obj.auto_named = False
+                            updated = True
+                    if updated:
                         self._refresh_tree(TAB_URL)
                 elif kind == "status":
                     txt, pct = payload  # type: ignore[misc]

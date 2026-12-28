@@ -40,6 +40,123 @@ def normalize_url(raw_url: str) -> str:
     return url
 
 
+def extract_recording_path(raw_url: str) -> str:
+    """
+    Resolve the logical recording path from an Adobe Connect URL, unwrapping HTML5
+    player wrappers such as `/system/get-player?urlPath=/p123456/`.
+    """
+    url = normalize_url(raw_url)
+    if not url:
+        return ""
+    parsed = urllib.parse.urlsplit(url)
+    for key, val in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        if key.lower() == "urlpath" and val.strip():
+            inner_path = urllib.parse.urlsplit(val.strip()).path.strip()
+            if inner_path:
+                if not inner_path.startswith("/"):
+                    inner_path = "/" + inner_path
+                return inner_path.rstrip("/")
+    return parsed.path.rstrip("/")
+
+
+def _is_ssl_cert_error(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(reason, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(reason):
+        return True
+    return False
+
+
+def seed_session_cookie(
+    cookie_jar: http.cookiejar.CookieJar,
+    host: str,
+    session_token: str | None,
+) -> None:
+    """Seed `BREEZESESSION` into `cookie_jar` without blocking `Set-Cookie` updates."""
+    clean_host = (host or "").strip().lower()
+    token = (session_token or "").strip()
+    if not clean_host or not token:
+        return
+    for existing in cookie_jar:
+        if existing.name.upper() == "BREEZESESSION" and existing.value:
+            return
+    eff_domain = f"{clean_host}.local" if "." not in clean_host else clean_host
+    cookie = http.cookiejar.Cookie(
+        version=0,
+        name="BREEZESESSION",
+        value=token,
+        port=None,
+        port_specified=False,
+        domain=eff_domain,
+        domain_specified=False,
+        domain_initial_dot=False,
+        path="/",
+        path_specified=True,
+        secure=False,
+        expires=None,
+        discard=True,
+        comment=None,
+        comment_url=None,
+        rest={},
+        rfc2109=False,
+    )
+    cookie_jar.set_cookie(cookie)
+
+
+def open_url_with_session(
+    url: str,
+    session_token: str | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 30,
+    cookie_jar: http.cookiejar.CookieJar | None = None,
+    log_fn: Callable[[str], None] | None = None,
+):
+    """
+    Open an HTTP(S) URL with `HTTPCookieProcessor` session management and automatic
+    fallback when a university server presents a self-signed or incomplete TLS chain.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    cj = cookie_jar if cookie_jar is not None else http.cookiejar.CookieJar()
+    seed_session_cookie(cj, host, session_token)
+
+    req_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+    }
+    if headers:
+        for k, v in headers.items():
+            if k.lower() != "cookie":
+                req_headers[k] = v
+
+    def _open_with_context(ssl_ctx: ssl.SSLContext):
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+            urllib.request.HTTPCookieProcessor(cj),
+        )
+        req = urllib.request.Request(url, headers=dict(req_headers))
+        return opener.open(req, timeout=timeout)
+
+    try:
+        return _open_with_context(ssl.create_default_context())
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if _is_ssl_cert_error(e):
+            if log_fn:
+                log_fn(
+                    f"[-] Warning: SSL certificate verification failed for '{host}'; "
+                    "retrying with unverified TLS."
+                )
+            return _open_with_context(ssl._create_unverified_context())
+        raise
+
+
 def prepare_zip_download_request(raw_url: str) -> tuple[str, str | None]:
     """
     Convert an Adobe Connect recording URL into a direct HTTP ZIP download URL
@@ -57,6 +174,7 @@ def prepare_zip_download_request(raw_url: str) -> tuple[str, str | None]:
 
     session_token: str | None = None
     has_download_zip = False
+    has_url_path_wrapper = False
     preserved_params: list[tuple[str, str]] = []
 
     for key, val in query_pairs:
@@ -68,17 +186,23 @@ def prepare_zip_download_request(raw_url: str) -> tuple[str, str | None]:
             preserved_params.append((key, val))
         elif k_low == "download" and val.lower() == "zip":
             has_download_zip = True
+        elif k_low == "urlpath" and val.strip():
+            has_url_path_wrapper = True
 
-    path = parsed.path.rstrip("/")
+    path = extract_recording_path(url)
     path_low = path.lower()
 
     if not path_low.endswith(".zip"):
         if path_low.endswith("/output"):
             path = f"{path}/meeting.zip"
-        elif "/output/" not in path_low:
+        elif "/output/" in path_low:
+            out_idx = path_low.find("/output/")
+            path = f"{path[:out_idx]}/output/meeting.zip"
+        else:
             path = f"{path}/output/meeting.zip"
 
-    final_params = query_pairs if (has_download_zip and query_pairs) else [("download", "zip")] + preserved_params
+    use_original_query = has_download_zip and query_pairs and not has_url_path_wrapper
+    final_params = query_pairs if use_original_query else [("download", "zip")] + preserved_params
     final_query = urllib.parse.urlencode(final_params)
     download_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, final_query, ""))
     return download_url, session_token
@@ -139,34 +263,18 @@ def extract_launch_params(raw_text: str) -> dict[str, str]:
     return params
 
 
-def parse_con_string(con_string: str, fallback_host: str) -> RTMPEndpoint:
-    """
-    Parse Adobe Connect conStrings values such as:
-      - rtmps://online4.tabrizu.ac.ir:2443/?rtmp://localhost:8506/
-      - rtmps://host:2443/
-      - rtmp://host:1935/
-    """
-    first = con_string.split(",")[0].strip() if con_string else ""
-    if not first:
-        return RTMPEndpoint(
-            scheme="rtmps",
-            host=fallback_host,
-            port=2443,
-            use_tls=True,
-            origin_prefix="",
-        )
-
+def _parse_single_con_entry(entry: str, fallback_host: str) -> RTMPEndpoint:
     origin_prefix = ""
-    edge_part = first
-    low = first.lower()
+    edge_part = entry
+    low = entry.lower()
     if "/?rtmp" in low:
         idx = low.find("/?rtmp")
-        edge_part = first[:idx]
-        origin_prefix = first[idx + 2 :].rstrip("/") + "/"
+        edge_part = entry[:idx]
+        origin_prefix = entry[idx + 2 :].rstrip("/") + "/"
     elif "?rtmp" in low:
         idx = low.find("?rtmp")
-        edge_part = first[:idx]
-        origin_prefix = first[idx + 1 :].rstrip("/") + "/"
+        edge_part = entry[:idx]
+        origin_prefix = entry[idx + 1 :].rstrip("/") + "/"
 
     parsed = urllib.parse.urlsplit(edge_part)
     scheme = (parsed.scheme or "rtmps").lower()
@@ -181,6 +289,52 @@ def parse_con_string(con_string: str, fallback_host: str) -> RTMPEndpoint:
         use_tls=use_tls,
         origin_prefix=origin_prefix,
     )
+
+
+def parse_con_strings(con_string: str, fallback_host: str) -> list[RTMPEndpoint]:
+    """
+    Parse all comma-separated Adobe Connect `conStrings` endpoints in priority order.
+    Direct TCP/TLS RTMP schemes (`rtmps`, `rtmp`) are prioritized ahead of HTTP-tunneled
+    `rtmpt`/`rtmpts` entries.
+    """
+    parts = [p.strip() for p in (con_string or "").split(",") if p.strip()]
+    if not parts:
+        return [
+            RTMPEndpoint(
+                scheme="rtmps",
+                host=fallback_host,
+                port=2443,
+                use_tls=True,
+                origin_prefix="",
+            )
+        ]
+
+    direct_eps: list[RTMPEndpoint] = []
+    other_eps: list[RTMPEndpoint] = []
+    seen: set[tuple[str, str, int, str]] = set()
+
+    for item in parts:
+        ep = _parse_single_con_entry(item, fallback_host)
+        sig = (ep.scheme, ep.host, ep.port, ep.origin_prefix)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        if ep.scheme in ("rtmps", "rtmp"):
+            direct_eps.append(ep)
+        else:
+            other_eps.append(ep)
+
+    return direct_eps + other_eps
+
+
+def parse_con_string(con_string: str, fallback_host: str) -> RTMPEndpoint:
+    """
+    Parse the primary Adobe Connect `conStrings` endpoint, such as:
+      - rtmps://online4.tabrizu.ac.ir:2443/?rtmp://localhost:8506/
+      - rtmps://host:2443/
+      - rtmp://host:1935/
+    """
+    return parse_con_strings(con_string, fallback_host)[0]
 
 
 
@@ -251,25 +405,15 @@ def fetch_page_title(
                 break
 
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    if session_token:
-        headers["Cookie"] = f"BREEZESESSION={session_token}"
-
-    req = urllib.request.Request(url, headers=headers)
     try:
-        try:
-            resp = urllib.request.urlopen(req, timeout=timeout, context=ssl.create_default_context())
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, ssl.SSLCertVerificationError):
-                resp = urllib.request.urlopen(req, timeout=timeout, context=ssl._create_unverified_context())
-            else:
-                return ""
-        with resp:
+        with open_url_with_session(
+            url,
+            session_token=session_token,
+            headers=headers,
+            timeout=timeout,
+        ) as resp:
             chunk = resp.read(256 * 1024)
             body = chunk.decode("utf-8", errors="ignore")
             return extract_page_title(body)
@@ -297,22 +441,14 @@ def fetch_session_metadata(
                 break
 
     cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    if session_token:
-        headers["Cookie"] = f"BREEZESESSION={session_token}"
 
-    fallback_q = dict(query_pairs)
-    fallback_q["html-view"] = "false"
+    fallback_pairs = [(k, v) for k, v in query_pairs if k.lower() != "html-view"]
+    fallback_pairs.append(("html-view", "false"))
     fallback_url = urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(fallback_q), "")
+        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(fallback_pairs), "")
     )
 
     merged: dict[str, str] = {}
@@ -323,9 +459,15 @@ def fetch_session_metadata(
         if attempt_idx > 0 and merged.get("conStrings") and merged.get("appInstance"):
             break
 
-        req = urllib.request.Request(target_url, headers=headers)
         try:
-            with opener.open(req, timeout=timeout) as resp:
+            with open_url_with_session(
+                target_url,
+                session_token=session_token,
+                headers=headers,
+                timeout=timeout,
+                cookie_jar=cj,
+                log_fn=log_fn if attempt_idx == 0 else None,
+            ) as resp:
                 final_page_url = resp.geturl()
                 body = resp.read().decode("utf-8", errors="ignore")
         except urllib.error.HTTPError as e:
@@ -354,9 +496,10 @@ def fetch_session_metadata(
             if v and not merged.get(k):
                 merged[k] = v
 
+        # Prefer the freshest BREEZESESSION cookie issued by the server if refreshed
         for cookie in cj:
             if cookie.name.upper() == "BREEZESESSION" and cookie.value:
-                merged.setdefault("session", cookie.value)
+                merged["session"] = cookie.value
 
     if session_token and not merged.get("session"):
         merged["session"] = session_token
@@ -368,7 +511,8 @@ def fetch_session_metadata(
         )
 
     host = merged.get("host") or (parsed.hostname or "")
-    endpoint = parse_con_string(merged.get("conStrings", ""), host)
+    endpoints = parse_con_strings(merged.get("conStrings", ""), host)
+    endpoint = endpoints[0]
     swf_url = merged.get("swfUrl") or f"https://{host}/common/meetingAS3/shell/shell.swf"
 
     meta = SessionMeta(
@@ -385,6 +529,7 @@ def fetch_session_metadata(
         account_id=merged.get("account_id", ""),
         swf_url=swf_url,
         title=page_title,
+        rtmp_endpoints=endpoints,
     )
 
     if log_fn:

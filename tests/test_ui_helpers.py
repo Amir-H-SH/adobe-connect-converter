@@ -6,7 +6,14 @@ import unittest
 from unittest.mock import patch
 
 import main as app_main
-from ac_converter.ui.app import classify_log_tag, classify_target, load_batch_file, parse_dropped_paths
+from ac_converter.ui.app import (
+    MODE_MAP,
+    classify_log_tag,
+    classify_target,
+    load_batch_file,
+    parse_dropped_paths,
+    resolve_unique_queue_name,
+)
 from scripts.build_exe import build_pyinstaller_command, find_default_icon
 
 
@@ -156,6 +163,14 @@ class TestUIAndPackaging(unittest.TestCase):
 
         # 200% DPI on 4K display (3840x2160): full 2x scale fits comfortably
         self.assertEqual(compute_window_geometry(920, 720, 3840, 2160, 2.0), (1840, 1440))
+
+    def test_resolve_unique_queue_name_and_auto_mode_map(self) -> None:
+        self.assertEqual(MODE_MAP["Auto (RTMPS -> ZIP)"], "auto")
+        existing = ["فیزیک ۱", "Lecture_A"]
+        self.assertEqual(resolve_unique_queue_name(existing, "فیزیک ۱"), "فیزیک ۱_2")
+        existing.append("فیزیک ۱_2")
+        self.assertEqual(resolve_unique_queue_name(existing, "فیزیک ۱"), "فیزیک ۱_3")
+        self.assertEqual(resolve_unique_queue_name(existing, "lecture_a"), "lecture_a_2")
 
 
 if __name__ == "__main__":

@@ -186,6 +186,186 @@ class TestRTMPClient(unittest.TestCase):
         self.assertEqual(contents["8"].total_slides, 13)
         self.assertEqual(contents["8"].name, "slides.pptx")
 
+    def test_extract_session_entities_isolates_stream_removed_and_updates_deferred_start(self) -> None:
+        events = [
+            # Initial state table at t=15ms lists screenshare_1_2 and a placeholder for cameraVoip_0_7
+            {
+                "time_ms": 15,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "StreamManagerId_Mainstream",
+                        "activeStreams": {
+                            "s1": {"streamName": "/screenshare_1_2", "streamType": "screenshare"},
+                            "a7": {"streamName": "/cameraVoip_0_7", "streamType": "cameraVoip"},
+                        },
+                        "streamAdded": {
+                            "streamName": "/cameraVoip_0_1",
+                            "streamType": "cameraVoip",
+                        },
+                    },
+                ],
+            },
+            # At t=50000ms cameraVoip_0_1 is removed while screenshare_1_2 is still in activeStreams
+            {
+                "time_ms": 50000,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "StreamManagerId_Mainstream",
+                        "activeStreams": {
+                            "s1": {"streamName": "/screenshare_1_2", "streamType": "screenshare"},
+                        },
+                        "streamRemoved": {
+                            "streamName": "/cameraVoip_0_1",
+                            "streamType": "cameraVoip",
+                        },
+                    },
+                ],
+            },
+            # At t=70000ms cameraVoip_0_7 actually starts via explicit streamAdded
+            {
+                "time_ms": 70000,
+                "values": [
+                    "playEvent",
+                    {
+                        "name": "StreamManagerId_Mainstream",
+                        "streamAdded": {
+                            "streamName": "/cameraVoip_0_7",
+                            "streamType": "cameraVoip",
+                        },
+                    },
+                ],
+            },
+        ]
+        media, _pods, _contents = rd.extract_session_entities(events)
+        by_stem = {m.stem: m for m in media}
+
+        self.assertEqual(by_stem["cameraVoip_0_1"].start_ms, 15)
+        self.assertEqual(by_stem["cameraVoip_0_1"].end_ms, 50000)
+        # screenshare_1_2 must NOT inherit streamRemoved from cameraVoip_0_1!
+        self.assertEqual(by_stem["screenshare_1_2"].start_ms, 15)
+        self.assertIsNone(by_stem["screenshare_1_2"].end_ms)
+        # cameraVoip_0_7 start_ms must update to its explicit streamAdded timestamp (70000)
+        self.assertEqual(by_stem["cameraVoip_0_7"].start_ms, 70000)
+        self.assertIsNone(by_stem["cameraVoip_0_7"].end_ms)
+
+    def test_rtmp_multi_endpoint_failover(self) -> None:
+        # Allocate and immediately close a socket to obtain a guaranteed closed local port
+        dead_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        dead_sock.bind(("127.0.0.1", 0))
+        dead_port = dead_sock.getsockname()[1]
+        dead_sock.close()
+
+        ready = threading.Event()
+        port_holder: list[int] = []
+
+        def run_server() -> None:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(2)
+            port_holder.append(srv.getsockname()[1])
+            ready.set()
+            conn, _ = srv.accept()
+            buf = bytearray()
+            try:
+                assert _srv_recv_exact(conn, 1, buf) == b"\x03"
+                c1 = _srv_recv_exact(conn, 1536, buf)
+                s1 = b"\x00" * 8 + b"\x55" * 1528
+                conn.sendall(b"\x03" + s1 + c1)
+                assert _srv_recv_exact(conn, 1536, buf) == s1
+
+                in_cs = 128
+                states: dict[int, list] = {}
+                next_sid = 1
+
+                def read_msg():
+                    nonlocal in_cs
+                    while True:
+                        b0 = _srv_recv_exact(conn, 1, buf)[0]
+                        fmt = (b0 >> 6) & 3
+                        csid = b0 & 0x3F
+                        st = states.setdefault(csid, [0, 0, 0, 0, bytearray()])
+                        if fmt == 0:
+                            h = _srv_recv_exact(conn, 11, buf)
+                            st[0] = (h[0] << 16) | (h[1] << 8) | h[2]
+                            st[1] = (h[3] << 16) | (h[4] << 8) | h[5]
+                            st[2] = h[6]
+                            st[3] = struct.unpack("<I", h[7:11])[0]
+                            st[4].clear()
+                        rem = st[1] - len(st[4])
+                        st[4].extend(_srv_recv_exact(conn, min(rem, in_cs), buf))
+                        if len(st[4]) == st[1]:
+                            data = bytes(st[4])
+                            st[4].clear()
+                            if st[2] == 1:
+                                in_cs = struct.unpack(">I", data[:4])[0]
+                                continue
+                            return st[2], st[0], st[3], data
+
+                while True:
+                    try:
+                        mtype, _ts, msid, data = read_msg()
+                    except EOFError:
+                        break
+                    if mtype != 20:
+                        continue
+                    vals = rd.amf0_decode_all(data)
+                    cmd, tx = vals[0], vals[1]
+                    if cmd == "connect":
+                        res = rd.amf0_encode_many("_result", tx, {}, {"code": "NetConnection.Connect.Success"})
+                        _srv_send_chunked(conn, 3, 20, 0, res)
+                    elif cmd == "createStream":
+                        sid = next_sid
+                        next_sid += 1
+                        res = rd.amf0_encode_many("_result", tx, None, float(sid))
+                        _srv_send_chunked(conn, 3, 20, 0, res)
+                    elif cmd == "play":
+                        sname = vals[3]
+                        if sname == "mainstream":
+                            e1 = rd.amf0_encode_many(
+                                "playEvent",
+                                {"streamAdded": {"streamName": "/cameraVoip_0_1", "streamType": "cameraVoip"}},
+                            )
+                            _srv_send_chunked(conn, 5, 18, msid, e1, ts=0)
+                        elif sname == "cameraVoip_0_1":
+                            _srv_send_chunked(conn, 5, 8, msid, b"\xaf\x00\x11\x90", ts=0)
+                            _srv_send_chunked(conn, 5, 8, msid, b"\xaf\x01" + b"\xbb" * 256, ts=20)
+                        _srv_send_chunked(conn, 2, 4, 0, struct.pack(">HI", 1, msid))
+                        stop = rd.amf0_encode_many("onStatus", 0.0, None, {"code": "NetStream.Play.Stop"})
+                        _srv_send_chunked(conn, 5, 20, msid, stop)
+            finally:
+                conn.close()
+                srv.close()
+
+        t = threading.Thread(target=run_server, daemon=True)
+        t.start()
+        ready.wait(5)
+        live_port = port_holder[0]
+
+        ep_dead = RTMPEndpoint(scheme="rtmp", host="127.0.0.1", port=dead_port, use_tls=False)
+        ep_live = RTMPEndpoint(scheme="rtmp", host="127.0.0.1", port=live_port, use_tls=False)
+        orig_fetch = rd.fetch_session_metadata
+        rd.fetch_session_metadata = lambda *a, **kw: SessionMeta(
+            raw_url="http://127.0.0.1/demo",
+            page_url="http://127.0.0.1/demo",
+            host="127.0.0.1",
+            rtmp=ep_dead,
+            rtmp_endpoints=[ep_dead, ep_live],
+            app_instance="7/1/output/",
+            ticket="demoTicket",
+        )
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                result = rd.download_recording_via_rtmps("http://127.0.0.1/demo", td, log_fn=lambda _m: None)
+                self.assertEqual(result.meta.rtmp.port, live_port)
+                self.assertEqual(len(result.media_streams), 1)
+                self.assertTrue(os.path.exists(result.media_streams[0].filepath))
+        finally:
+            rd.fetch_session_metadata = orig_fetch
+            t.join(timeout=3)
+
     def test_end_to_end_mock_rtmp_download_with_pod_stream(self) -> None:
         ready = threading.Event()
         port_holder: list[int] = []

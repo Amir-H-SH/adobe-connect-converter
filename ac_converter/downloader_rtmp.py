@@ -18,6 +18,7 @@ from .models import (
     ContentAsset,
     MediaStreamInfo,
     PodStreamInfo,
+    RTMPEndpoint,
     RTMPSDownloadResult,
     SessionMeta,
 )
@@ -860,90 +861,159 @@ def extract_session_entities(
       3. Uploaded presentation documents (PDF / PowerPoint) from ContentManagerId_Mainstream.
     """
     media_map: dict[str, MediaStreamInfo] = {}
+    explicit_starts: set[str] = set()
     pod_map: dict[str, PodStreamInfo] = {}
     contents: dict[str, ContentAsset] = {}
 
+    def _record_media_stream(d: dict[str, Any], ts_ms: int, action_ctx: str | None) -> None:
+        raw_sname = d.get("streamName")
+        if not isinstance(raw_sname, str):
+            return
+        m = EXACT_MEDIA_STEM_RE.match(raw_sname.strip())
+        if not m:
+            return
+        stem = _clean_stem(m.group(1))
+        stype = str(
+            d.get("streamType")
+            or ("screenshare" if stem.startswith("screenshare") else "cameraVoip")
+        )
+        if stem not in media_map:
+            init_start = 0 if action_ctx == "removed" else ts_ms
+            media_map[stem] = MediaStreamInfo(stem=stem, stream_type=stype, start_ms=init_start)
+            if action_ctx == "added":
+                explicit_starts.add(stem)
+            elif action_ctx == "removed":
+                media_map[stem].end_ms = ts_ms
+            return
+
+        info = media_map[stem]
+        if action_ctx == "added":
+            if stem not in explicit_starts:
+                info.start_ms = ts_ms
+                explicit_starts.add(stem)
+        elif action_ctx == "removed":
+            if ts_ms >= info.start_ms:
+                info.end_ms = ts_ms
+
+    def _record_content_descriptor(nv: dict[str, Any]) -> None:
+        desc = nv.get("documentDescriptor")
+        if not isinstance(desc, dict):
+            return
+        ct_raw = nv.get("ctID")
+        ct_id = str(int(ct_raw)) if isinstance(ct_raw, (int, float)) else str(ct_raw or "")
+        if not ct_id:
+            return
+        existing = contents.get(ct_id) or ContentAsset(ct_id=ct_id)
+        if desc.get("theName"):
+            existing.name = str(desc["theName"])
+        if desc.get("theType"):
+            existing.content_type = str(desc["theType"])
+        if desc.get("contentOutputPath"):
+            existing.content_output_path = str(desc["contentOutputPath"])
+        if desc.get("playbackContentOutputPath"):
+            existing.playback_output_path = str(desc["playbackContentOutputPath"])
+        if desc.get("playbackFileNameHTMLClient"):
+            existing.playback_file_html = str(desc["playbackFileNameHTMLClient"])
+        elif desc.get("playbackFileName"):
+            existing.playback_file_html = str(desc["playbackFileName"])
+        elif desc.get("theUrl") and not existing.playback_file_html:
+            existing.playback_file_html = str(desc["theUrl"])
+        if desc.get("downloadUrl"):
+            existing.download_url = str(desc["downloadUrl"])
+        if desc.get("scoID"):
+            existing.sco_id = str(desc["scoID"])
+        if desc.get("totalSlides"):
+            try:
+                existing.total_slides = int(float(desc["totalSlides"]))
+            except (TypeError, ValueError):
+                pass
+        if desc.get("contentW"):
+            try:
+                existing.width = int(float(desc["contentW"]))
+            except (TypeError, ValueError):
+                pass
+        if desc.get("contentH"):
+            try:
+                existing.height = int(float(desc["contentH"]))
+            except (TypeError, ValueError):
+                pass
+        contents[ct_id] = existing
+
+    def _walk_node(node: Any, ts_ms: int, action_ctx: str | None = None, in_old_value: bool = False) -> None:
+        if isinstance(node, dict):
+            _record_media_stream(node, ts_ms, action_ctx)
+
+            if not in_old_value:
+                # 2. Discover pod streams (FtContent*, FtStage*) from layoutManagerSerialized
+                fname = node.get("fileName")
+                ptype = node.get("type")
+                if isinstance(fname, str) and isinstance(ptype, str):
+                    if ptype in ("FtContent", "FtStage") or fname.lower().startswith(("ftcontent", "ftstage")):
+                        key = fname.strip()
+                        if key and key not in pod_map:
+                            pod_map[key] = PodStreamInfo(file_name=key, pod_type=ptype)
+
+                # 3. Discover PDF/PPTX content assets from setContentSo (ONLY newValue, never oldValue)
+                if "newValue" in node and isinstance(node["newValue"], dict):
+                    _record_content_descriptor(node["newValue"])
+
+            code_low = str(node.get("code", "")).lower()
+            nv_obj = node.get("newValue")
+            ov_obj = node.get("oldValue")
+            new_stream_name = nv_obj.get("streamName") if isinstance(nv_obj, dict) else None
+            old_stream_name = ov_obj.get("streamName") if isinstance(ov_obj, dict) else None
+
+            for k, v in node.items():
+                k_str = str(k)
+                k_low = k_str.lower()
+                if k_str == "oldValue":
+                    # Only inspect oldValue when a stream slot was deleted or replaced by a new streamName
+                    if code_low == "delete" or (
+                        isinstance(old_stream_name, str)
+                        and old_stream_name != new_stream_name
+                    ):
+                        _walk_node(v, ts_ms, action_ctx="removed", in_old_value=True)
+                    continue
+
+                child_ctx = action_ctx
+                if k_low in ("streamadded", "streamsadded"):
+                    child_ctx = "added"
+                elif k_low in ("streamremoved", "streamsremoved"):
+                    child_ctx = "removed"
+                elif k_str == "newValue" and isinstance(new_stream_name, str) and child_ctx is None:
+                    child_ctx = "added"
+                _walk_node(v, ts_ms, action_ctx=child_ctx, in_old_value=in_old_value)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk_node(item, ts_ms, action_ctx=action_ctx, in_old_value=in_old_value)
+
     for ev in events:
-        ts_ms = int(ev.get("time_ms", 0))
+        raw_ts = int(ev.get("time_ms", 0))
+        ts_ms = 0 if (raw_ts < 0 or raw_ts >= MAX_VALID_RTMP_TS) else raw_ts
         payload = ev.get("values", [])
-        flat_hint = _flatten_to_text(payload)
 
-        # 1. Discover exact media streams from StreamManagerId_Mainstream dicts
-        for d in _walk_dicts(payload):
-            raw_sname = d.get("streamName")
-            if isinstance(raw_sname, str):
-                m = EXACT_MEDIA_STEM_RE.match(raw_sname.strip())
-                if m:
+        top_ctx: str | None = None
+        if isinstance(payload, list) and len(payload) >= 3 and isinstance(payload[2], str):
+            cmd_low = payload[2].lower()
+            if "streamadded" in cmd_low:
+                top_ctx = "added"
+            elif "streamremoved" in cmd_low:
+                top_ctx = "removed"
+
+        _walk_node(payload, ts_ms, action_ctx=top_ctx)
+
+    # Fallback regex only if the entire mainstream used an unrecognized StreamManager schema
+    if not media_map:
+        for ev in events:
+            raw_ts = int(ev.get("time_ms", 0))
+            ts_ms = 0 if (raw_ts < 0 or raw_ts >= MAX_VALID_RTMP_TS) else raw_ts
+            flat_hint = _flatten_to_text(ev.get("values", []))
+            if "cameraVoip_" in flat_hint or "screenshare_" in flat_hint:
+                for m in FALLBACK_MEDIA_STEM_RE.finditer(flat_hint):
                     stem = _clean_stem(m.group(1))
-                    stype = str(d.get("streamType") or ("screenshare" if stem.startswith("screenshare") else "cameraVoip"))
-                    if stem not in media_map:
+                    if stem and stem not in media_map:
+                        stype = "screenshare" if stem.startswith("screenshare") else "cameraVoip"
                         media_map[stem] = MediaStreamInfo(stem=stem, stream_type=stype, start_ms=ts_ms)
-                    if "streamRemoved" in flat_hint:
-                        media_map[stem].end_ms = ts_ms
-                    elif "streamAdded" in flat_hint and media_map[stem].start_ms == 0 and ts_ms > 0:
-                        media_map[stem].start_ms = ts_ms
-
-            # 2. Discover pod streams (FtContent*, FtStage*) from layoutManagerSerialized
-            fname = d.get("fileName")
-            ptype = d.get("type")
-            if isinstance(fname, str) and isinstance(ptype, str):
-                if ptype in ("FtContent", "FtStage") or fname.lower().startswith(("ftcontent", "ftstage")):
-                    key = fname.strip()
-                    if key and key not in pod_map:
-                        pod_map[key] = PodStreamInfo(file_name=key, pod_type=ptype)
-
-            # 3. Discover PDF/PPTX content assets from setContentSo (ONLY newValue, never oldValue)
-            if "newValue" in d and isinstance(d["newValue"], dict):
-                nv = d["newValue"]
-                desc = nv.get("documentDescriptor")
-                if isinstance(desc, dict):
-                    ct_raw = nv.get("ctID")
-                    ct_id = str(int(ct_raw)) if isinstance(ct_raw, (int, float)) else str(ct_raw or "")
-                    if not ct_id:
-                        continue
-                    existing = contents.get(ct_id) or ContentAsset(ct_id=ct_id)
-                    if desc.get("theName"):
-                        existing.name = str(desc["theName"])
-                    if desc.get("theType"):
-                        existing.content_type = str(desc["theType"])
-                    if desc.get("contentOutputPath"):
-                        existing.content_output_path = str(desc["contentOutputPath"])
-                    if desc.get("playbackContentOutputPath"):
-                        existing.playback_output_path = str(desc["playbackContentOutputPath"])
-                    if desc.get("playbackFileNameHTMLClient"):
-                        existing.playback_file_html = str(desc["playbackFileNameHTMLClient"])
-                    elif desc.get("playbackFileName"):
-                        existing.playback_file_html = str(desc["playbackFileName"])
-                    elif desc.get("theUrl") and not existing.playback_file_html:
-                        existing.playback_file_html = str(desc["theUrl"])
-                    if desc.get("downloadUrl"):
-                        existing.download_url = str(desc["downloadUrl"])
-                    if desc.get("scoID"):
-                        existing.sco_id = str(desc["scoID"])
-                    if desc.get("totalSlides"):
-                        try:
-                            existing.total_slides = int(float(desc["totalSlides"]))
-                        except (TypeError, ValueError):
-                            pass
-                    if desc.get("contentW"):
-                        try:
-                            existing.width = int(float(desc["contentW"]))
-                        except (TypeError, ValueError):
-                            pass
-                    if desc.get("contentH"):
-                        try:
-                            existing.height = int(float(desc["contentH"]))
-                        except (TypeError, ValueError):
-                            pass
-                    contents[ct_id] = existing
-
-        # Fallback regex only for strict _X_Y stems if StreamManager structure differed
-        if not media_map and ("cameraVoip_" in flat_hint or "screenshare_" in flat_hint):
-            for m in FALLBACK_MEDIA_STEM_RE.finditer(flat_hint):
-                stem = _clean_stem(m.group(1))
-                if stem and stem not in media_map:
-                    stype = "screenshare" if stem.startswith("screenshare") else "cameraVoip"
-                    media_map[stem] = MediaStreamInfo(stem=stem, stream_type=stype, start_ms=ts_ms)
 
     return list(media_map.values()), list(pod_map.values()), contents
 
@@ -952,13 +1022,16 @@ def extract_session_entities(
 # Connection Candidates & Stream Playback
 # ==========================================
 
-def build_connect_candidates(meta: SessionMeta) -> list[tuple[str, str, str, tuple[Any, ...]]]:
+def build_connect_candidates(
+    meta: SessionMeta,
+    endpoint: RTMPEndpoint | None = None,
+) -> list[tuple[str, str, str, tuple[Any, ...]]]:
     """
     Build ordered (app, tc_url, stream_prefix, extra_args) candidates.
     Prioritizes Adobe Connect 11.2+ authenticated ticket/ott extra_args first so
     university LMS servers connect on the very first attempt.
     """
-    rtmp = meta.rtmp
+    rtmp = endpoint or meta.rtmp
     edge_base = f"{rtmp.scheme}://{rtmp.host}:{rtmp.port}"
     origin_prefix = rtmp.origin_prefix
 
@@ -1035,8 +1108,9 @@ def _connect_single_candidate(
     cancel_event: threading.Event | None = None,
     log_fn: Callable[[str], None] | None = None,
     label: str = "",
+    endpoint: RTMPEndpoint | None = None,
 ) -> tuple[RTMPClient, str]:
-    rtmp = meta.rtmp
+    rtmp = endpoint or meta.rtmp
     app, tc_url, stream_prefix, extra_args = candidate
     client = RTMPClient(
         host=rtmp.host,
@@ -1556,17 +1630,23 @@ def download_recording_via_rtmps(
     if status_fn:
         status_fn("RTMPS: Connecting to media server...", 5.0)
 
-    candidates = build_connect_candidates(meta)
+    endpoints = list(meta.rtmp_endpoints) if meta.rtmp_endpoints else [meta.rtmp]
     stream_dir = meta.stream_name.strip("/")
     app_inst = meta.app_instance.strip("/")
 
     client: RTMPClient | None = None
     active_candidate: tuple[str, str, str, tuple[Any, ...]] | None = None
+    active_endpoint: RTMPEndpoint = endpoints[0]
     mainstream_events: list[dict[str, Any]] = []
     resolved_prefix = ""
     last_err: Exception | None = None
 
-    for idx, cand in enumerate(candidates, 1):
+    attempt_plan: list[tuple[RTMPEndpoint, tuple[str, str, str, tuple[Any, ...]]]] = []
+    for ep in endpoints:
+        for cand in build_connect_candidates(meta, endpoint=ep):
+            attempt_plan.append((ep, cand))
+
+    for idx, (ep, cand) in enumerate(attempt_plan, 1):
         if cancel_event and cancel_event.is_set():
             raise RTMPCancelledError("Cancelled by user.")
 
@@ -1576,13 +1656,14 @@ def download_recording_via_rtmps(
                 cand,
                 cancel_event=cancel_event,
                 log_fn=log_fn,
-                label=f"(candidate #{idx}/{len(candidates)})",
+                label=f"(candidate #{idx}/{len(attempt_plan)})",
+                endpoint=ep,
             )
         except RTMPCancelledError:
             raise
         except Exception as e:
             last_err = e
-            log_fn(f"[-] RTMP connect candidate #{idx} failed: {e}")
+            log_fn(f"[-] RTMP connect candidate #{idx} ({ep.scheme}://{ep.host}:{ep.port}) failed: {e}")
             continue
 
         try:
@@ -1605,8 +1686,10 @@ def download_recording_via_rtmps(
                     if pair not in ms_cands:
                         ms_cands.append(pair)
 
-            def _reconnect_same() -> RTMPClient:
-                c_new, _ = _connect_single_candidate(meta, cand, cancel_event=cancel_event)
+            def _reconnect_same(bound_ep: RTMPEndpoint = ep, bound_cand=cand) -> RTMPClient:
+                c_new, _ = _connect_single_candidate(
+                    meta, bound_cand, cancel_event=cancel_event, endpoint=bound_ep
+                )
                 return c_new
 
             mainstream_events, resolved_prefix, client = _download_data_stream_events(
@@ -1617,6 +1700,8 @@ def download_recording_via_rtmps(
                 reconnect_fn=_reconnect_same,
             )
             active_candidate = cand
+            active_endpoint = ep
+            meta.rtmp = ep
             break
         except RTMPCancelledError:
             if client:
@@ -1650,36 +1735,51 @@ def download_recording_via_rtmps(
 
         def _reconnect_with_fresh_ticket() -> RTMPClient:
             """Re-fetch launch metadata using the session cookie to obtain a fresh one-time ticket."""
-            nonlocal meta, active_candidate
+            nonlocal meta, active_candidate, active_endpoint
             try:
                 fresh_meta = fetch_session_metadata(
                     raw_url,
                     session_token=session_token or meta.session_token,
                     log_fn=None,
                 )
-                fresh_cands = build_connect_candidates(fresh_meta)
-                for f_idx, f_cand in enumerate(fresh_cands[:6], 1):
-                    try:
-                        c_new, _ = _connect_single_candidate(
-                            fresh_meta,
-                            f_cand,
-                            cancel_event=cancel_event,
-                            log_fn=log_fn,
-                            label=f"(reconnect #{f_idx})",
-                        )
-                        meta = fresh_meta
-                        active_candidate = f_cand
-                        return c_new
-                    except RTMPCancelledError:
-                        raise
-                    except Exception:
-                        continue
+                fresh_eps = list(fresh_meta.rtmp_endpoints) if fresh_meta.rtmp_endpoints else [fresh_meta.rtmp]
+                # Prefer the already-verified active endpoint host/port first
+                fresh_eps.sort(
+                    key=lambda e: 0 if (e.host == active_endpoint.host and e.port == active_endpoint.port) else 1
+                )
+                tried = 0
+                for f_ep in fresh_eps:
+                    for f_cand in build_connect_candidates(fresh_meta, endpoint=f_ep)[:6]:
+                        tried += 1
+                        try:
+                            c_new, _ = _connect_single_candidate(
+                                fresh_meta,
+                                f_cand,
+                                cancel_event=cancel_event,
+                                log_fn=log_fn,
+                                label=f"(reconnect #{tried})",
+                                endpoint=f_ep,
+                            )
+                            fresh_meta.rtmp = f_ep
+                            meta = fresh_meta
+                            active_candidate = f_cand
+                            active_endpoint = f_ep
+                            return c_new
+                        except RTMPCancelledError:
+                            raise
+                        except Exception:
+                            continue
             except RTMPCancelledError:
                 raise
             except Exception as meta_err:
                 log_fn(f"[-] Could not refresh RTMPS ticket ({meta_err}); retrying cached candidate...")
             c_fallback, _ = _connect_single_candidate(
-                meta, active_candidate, cancel_event=cancel_event, log_fn=log_fn, label="(reconnect)"
+                meta,
+                active_candidate,
+                cancel_event=cancel_event,
+                log_fn=log_fn,
+                label="(reconnect)",
+                endpoint=active_endpoint,
             )
             return c_fallback
 

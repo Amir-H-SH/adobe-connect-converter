@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
+import re
 import shutil
 import sys
 import subprocess
 import tempfile
 import threading
-import urllib.parse
 import zipfile
 from typing import Callable
 
@@ -29,7 +30,14 @@ from .downloader_zip import (
 from .models import JobConfig, JobResult, SessionMeta
 from .slide_renderer import SlideRenderCancelledError, render_slide_timeline
 from .timeline import build_session_timeline
-from .url_parser import fetch_page_title, prepare_zip_download_request, sanitize_filename
+from .url_parser import (
+    MetadataError,
+    extract_recording_path,
+    fetch_page_title,
+    normalize_url,
+    prepare_zip_download_request,
+    sanitize_filename,
+)
 
 
 
@@ -81,10 +89,33 @@ def find_meeting_work_dir(extracted_root: str) -> str | None:
     return None
 
 
+_IGNORED_URL_SEGMENTS = {
+    "output",
+    "meeting.zip",
+    "index.htm",
+    "index.html",
+    "meeting.htm",
+    "meeting.html",
+    "system",
+    "get-player",
+    "common",
+    "meetinghtml",
+    "meetingas3",
+    "shell",
+    "shell.swf",
+}
+
+
 def derive_name_from_url(raw_url: str, fallback: str = "adobe_connect_session") -> str:
     """Extract a clean default filename from an Adobe Connect URL path (e.g. pqlz7mmoj417)."""
-    parsed = urllib.parse.urlsplit(raw_url.strip())
-    parts = [p for p in parsed.path.split("/") if p and p.lower() not in ("output", "meeting.zip")]
+    rec_path = extract_recording_path(raw_url)
+    parts = [
+        p
+        for p in rec_path.split("/")
+        if p
+        and p.lower() not in _IGNORED_URL_SEGMENTS
+        and not re.match(r"^_a\d+$", p.lower())
+    ]
     if parts:
         return sanitize_filename(parts[-1])
     return sanitize_filename(fallback)
@@ -104,6 +135,8 @@ class ConversionEngine:
         self.cancel_event = cancel_event or threading.Event()
         self._proc_lock = threading.Lock()
         self._current_proc: subprocess.Popen | None = None
+        # Maps (abs_output_dir, stem_lower) -> normalized_url for auto-named URL jobs in this batch
+        self._auto_url_stems: dict[tuple[str, str], str] = {}
 
     def _set_status(self, text: str, pct: float | None = None) -> None:
         if self.status_fn:
@@ -368,10 +401,26 @@ class ConversionEngine:
             if os.path.exists(temp_extract_dir):
                 shutil.rmtree(temp_extract_dir, ignore_errors=True)
 
-    def _run_rtmps_pipeline(
-        self, raw_url: str, config: JobConfig, stem: str, session_token: str | None
-    ) -> JobResult:
-        temp_rtmp_dir = tempfile.mkdtemp(prefix="ac_rtmp_", dir=config.output_dir)
+    def _disambiguate_auto_url_stem(self, output_dir: str, base_stem: str, norm_url: str) -> str:
+        """Ensure distinct URLs sharing the same auto-detected page title get unique stems in a batch."""
+        abs_dir = os.path.abspath(output_dir)
+        cand = base_stem
+        suffix = 2
+        while True:
+            owner = self._auto_url_stems.get((abs_dir, cand.lower()))
+            if owner is None or owner == norm_url:
+                return cand
+            cand = f"{base_stem}_{suffix}"
+            suffix += 1
+
+    def _download_rtmps_to_dir(
+        self,
+        raw_url: str,
+        temp_rtmp_dir: str,
+        stem: str,
+        session_token: str | None,
+    ):
+        """Download recording streams via RTMPS into `temp_rtmp_dir`, returning `(dl_result, error)`."""
         try:
             dl_result = download_recording_via_rtmps(
                 raw_url=raw_url,
@@ -381,52 +430,30 @@ class ConversionEngine:
                 status_fn=self._set_status,
                 cancel_event=self.cancel_event,
             )
-            if self.cancel_event.is_set():
-                return JobResult(status="cancelled", message="Cancelled by user")
-
-            return self.process_work_dir(
-                dl_result.work_dir, config, meta=dl_result.meta, default_stem=stem
-            )
-        except RTMPCancelledError:
+            return dl_result, None
+        except RTMPCancelledError as e:
             self.log(f"[-] RTMPS download cancelled for '{stem}'.")
-            return JobResult(status="cancelled", message="Cancelled by user")
+            return None, e
         except RTMPAuthError as e:
             self.log(f"[!] RTMPS Auth Error: {e}")
-            return JobResult(status="failed", message=str(e))
-        except RTMPError as e:
+            return None, e
+        except (RTMPError, MetadataError) as e:
             self.log(f"[!] RTMPS Error: {e}")
-            return JobResult(status="failed", message=str(e))
+            return None, e
         except Exception as e:
             self.log(f"[!] Unexpected RTMPS error: {e}")
-            return JobResult(status="failed", message=str(e))
-        finally:
-            if os.path.exists(temp_rtmp_dir):
-                shutil.rmtree(temp_rtmp_dir, ignore_errors=True)
+            return None, e
 
-    def process_url(self, raw_url: str, config: JobConfig) -> JobResult:
-        """Download an Adobe Connect recording from a URL (ZIP / RTMPS / Auto) and render it."""
-        dl_url, session_token = prepare_zip_download_request(raw_url)
-        default_stem = derive_name_from_url(raw_url)
-        if not config.output_name:
-            fetched_title = fetch_page_title(raw_url, session_token=session_token)
-            if fetched_title:
-                default_stem = fetched_title
-                self.log(f"[*] Detected session title: {default_stem}")
-        stem, fmt = self._resolve_output_stem(config, default_stem)
-
-        existing = self._find_existing_output(config.output_dir, stem, fmt)
-        if existing and not config.overwrite:
-            self.log(f"[!] Output for '{stem}.{fmt}' already exists. Skipped.")
-            return JobResult(status="skipped", output_path=existing, message="Already exists")
-
-        mode = config.download_mode.lower().strip()
-        if mode == "rtmps":
-            return self._run_rtmps_pipeline(raw_url, config, stem, session_token)
-
-        # Try HTTP ZIP first (for "auto" and "zip" modes)
+    def _run_zip_pipeline(
+        self,
+        dl_url: str,
+        config: JobConfig,
+        stem: str,
+        session_token: str | None,
+    ) -> JobResult:
+        """Download `meeting.zip` over HTTP(S), convert it, and manage cleanup/bundling."""
         self.log(f"[*] Checking direct ZIP URL: {dl_url}")
         zip_path = os.path.join(config.output_dir, f"{stem}.zip")
-        need_rtmp_fallback = False
 
         def _on_zip_prog(done: int, total: int) -> None:
             mb_done = done / (1024 * 1024)
@@ -445,18 +472,20 @@ class ConversionEngine:
                 session_token=session_token,
                 cancel_event=self.cancel_event,
                 progress_cb=_on_zip_prog,
+                log_fn=self.log,
             )
             self.log("[+] ZIP download complete.")
         except DownloadCancelledError:
+            if os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
             self.log(f"[-] Download cancelled for '{stem}'.")
             return JobResult(status="cancelled", message="Cancelled by user")
         except DownloadAccessError as e:
             self.log(f"[!] {e}")
-            if mode == "auto":
-                need_rtmp_fallback = True
-                self.log("[*] Switching automatically to RTMPS stream downloader (port 2443)...")
-            else:
-                return JobResult(status="failed", message=str(e))
+            return JobResult(status="failed", message=str(e))
         except Exception as e:
             self.log(f"[!] ZIP download failed for '{stem}': {e}")
             if os.path.exists(zip_path):
@@ -465,9 +494,6 @@ class ConversionEngine:
                 except OSError:
                     pass
             return JobResult(status="failed", message=str(e))
-
-        if need_rtmp_fallback:
-            return self._run_rtmps_pipeline(raw_url, config, stem, session_token)
 
         res = self.process_local_zip(zip_path, config)
         if config.delete_zip:
@@ -491,3 +517,80 @@ class ConversionEngine:
             self.log(f"[+] Bundled video and archive inside '{stem}/'.")
 
         return res
+
+    def process_url(self, raw_url: str, config: JobConfig) -> JobResult:
+        """
+        Download an Adobe Connect recording from a URL and render it.
+
+        Modes:
+          - `auto` (default): Tries RTMPS first so PDF/PPTX slides, whiteboard annotations,
+            and Pause/Resume compaction are preserved; automatically falls back to HTTP ZIP
+            if RTMPS streaming (port 2443) is blocked or unavailable.
+          - `rtmps`: RTMPS streaming only.
+          - `zip`: Direct HTTP `meeting.zip` download only.
+        """
+        norm_url = normalize_url(raw_url)
+        dl_url, session_token = prepare_zip_download_request(raw_url)
+        default_stem = derive_name_from_url(raw_url)
+        is_auto_named = not bool(config.output_name.strip())
+
+        if is_auto_named:
+            fetched_title = fetch_page_title(raw_url, session_token=session_token)
+            if fetched_title:
+                default_stem = fetched_title
+                self.log(f"[*] Detected session title: {default_stem}")
+
+        stem, fmt = self._resolve_output_stem(config, default_stem)
+        if is_auto_named:
+            stem = self._disambiguate_auto_url_stem(config.output_dir, stem, norm_url)
+
+        job_cfg = replace(config, output_name=stem)
+        abs_out_dir = os.path.abspath(config.output_dir)
+
+        def _remember_stem(result: JobResult) -> JobResult:
+            if is_auto_named and result.status in ("ok", "skipped"):
+                self._auto_url_stems[(abs_out_dir, stem.lower())] = norm_url
+            return result
+
+        existing = self._find_existing_output(job_cfg.output_dir, stem, fmt)
+        if existing and not job_cfg.overwrite:
+            self.log(f"[!] Output for '{stem}.{fmt}' already exists. Skipped.")
+            return _remember_stem(
+                JobResult(status="skipped", output_path=existing, message="Already exists")
+            )
+
+        mode = job_cfg.download_mode.lower().strip()
+        if mode == "zip":
+            return _remember_stem(self._run_zip_pipeline(dl_url, job_cfg, stem, session_token))
+
+        # Primary path for "auto" and "rtmps": RTMPS stream downloader
+        temp_rtmp_dir = tempfile.mkdtemp(prefix="ac_rtmp_", dir=job_cfg.output_dir)
+        rtmp_err: Exception | None = None
+        try:
+            dl_result, rtmp_err = self._download_rtmps_to_dir(
+                raw_url=raw_url,
+                temp_rtmp_dir=temp_rtmp_dir,
+                stem=stem,
+                session_token=session_token,
+            )
+            if isinstance(rtmp_err, RTMPCancelledError) or self.cancel_event.is_set():
+                return JobResult(status="cancelled", message="Cancelled by user")
+
+            if dl_result is not None:
+                res = self.process_work_dir(
+                    dl_result.work_dir, job_cfg, meta=dl_result.meta, default_stem=stem
+                )
+                return _remember_stem(res)
+        finally:
+            if os.path.exists(temp_rtmp_dir):
+                shutil.rmtree(temp_rtmp_dir, ignore_errors=True)
+
+        if mode != "auto":
+            return JobResult(status="failed", message=str(rtmp_err or "RTMPS download failed"))
+
+        self.log("[*] Switching automatically to HTTP ZIP download fallback...")
+        zip_res = self._run_zip_pipeline(dl_url, job_cfg, stem, session_token)
+        if zip_res.status == "failed" and rtmp_err is not None:
+            combined_msg = f"RTMPS: {rtmp_err} | ZIP: {zip_res.message}"
+            return JobResult(status="failed", message=combined_msg)
+        return _remember_stem(zip_res)

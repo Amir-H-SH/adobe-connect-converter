@@ -134,9 +134,15 @@ def render_presenter_slide_with_meta(
         return Image.new("RGB", (width, height), (0, 0, 0)), (0, 0, width, height), (float(base_w), float(base_h))
 
     if len(slide_asset.image_paths) == 1:
-        with Image.open(slide_asset.image_paths[0]) as im:
-            canvas, box = fit_image_to_canvas_with_box(im, width, height)
-            return canvas, box, (float(base_w), float(base_h))
+        box0 = slide_asset.layer_boxes[0] if slide_asset.layer_boxes else None
+        if box0 is None or box0 == (0, 0, base_w, base_h):
+            try:
+                with Image.open(slide_asset.image_paths[0]) as im:
+                    if im.size == (base_w, base_h) and im.mode == "RGB":
+                        canvas, box = fit_image_to_canvas_with_box(im, width, height)
+                        return canvas, box, (float(base_w), float(base_h))
+            except Exception:
+                pass
 
     composed = Image.new("RGBA", (base_w, base_h), (255, 255, 255, 255))
 

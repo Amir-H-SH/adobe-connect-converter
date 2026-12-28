@@ -16,6 +16,19 @@ class RTMPEndpoint:
     use_tls: bool = True
     origin_prefix: str = ""  # e.g. "rtmp://localhost:8506/"
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RTMPEndpoint:
+        return cls(
+            scheme=str(data.get("scheme", "rtmps")),
+            host=str(data.get("host", "")),
+            port=int(data.get("port", 2443)),
+            use_tls=bool(data.get("use_tls", True)),
+            origin_prefix=str(data.get("origin_prefix", "")),
+        )
+
 
 @dataclass(slots=True)
 class SessionMeta:
@@ -34,6 +47,7 @@ class SessionMeta:
     account_id: str = ""
     swf_url: str = ""
     title: str = ""
+    rtmp_endpoints: list[RTMPEndpoint] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -41,13 +55,15 @@ class SessionMeta:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionMeta:
         rtmp_raw = data.get("rtmp") or {}
-        endpoint = RTMPEndpoint(
-            scheme=str(rtmp_raw.get("scheme", "rtmps")),
-            host=str(rtmp_raw.get("host", "")),
-            port=int(rtmp_raw.get("port", 2443)),
-            use_tls=bool(rtmp_raw.get("use_tls", True)),
-            origin_prefix=str(rtmp_raw.get("origin_prefix", "")),
-        )
+        endpoint = RTMPEndpoint.from_dict(rtmp_raw) if isinstance(rtmp_raw, dict) else RTMPEndpoint()
+        raw_eps = data.get("rtmp_endpoints")
+        endpoints: list[RTMPEndpoint] = []
+        if isinstance(raw_eps, list):
+            for item in raw_eps:
+                if isinstance(item, dict):
+                    endpoints.append(RTMPEndpoint.from_dict(item))
+        if not endpoints and endpoint.host:
+            endpoints = [endpoint]
         return cls(
             raw_url=str(data.get("raw_url", "")),
             page_url=str(data.get("page_url", "")),
@@ -62,6 +78,7 @@ class SessionMeta:
             account_id=str(data.get("account_id", "")),
             swf_url=str(data.get("swf_url", "")),
             title=str(data.get("title", "")),
+            rtmp_endpoints=endpoints,
         )
 
 

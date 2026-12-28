@@ -5,8 +5,9 @@ from __future__ import annotations
 import os
 import threading
 import urllib.error
-import urllib.request
 from typing import Callable
+
+from .url_parser import open_url_with_session
 
 ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 DEFAULT_HTTP_TIMEOUT = 180
@@ -61,6 +62,7 @@ def download_zip_archive(
     timeout: int = DEFAULT_HTTP_TIMEOUT,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> str:
     """
     Download an Adobe Connect meeting.zip archive directly over HTTP(S).
@@ -72,14 +74,18 @@ def download_zip_archive(
         timeout: Socket read timeout in seconds (default 180s for large server-generated ZIPs).
         cancel_event: Optional threading.Event to abort mid-download.
         progress_cb: Optional callback `(downloaded_bytes, total_bytes)`.
+        log_fn: Optional logger callback.
     """
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-    if session_token:
-        headers["Cookie"] = f"BREEZESESSION={session_token}"
+    if cancel_event and cancel_event.is_set():
+        raise DownloadCancelledError("Download cancelled by user.")
 
-    req = urllib.request.Request(download_url, headers=headers)
     try:
-        resp = urllib.request.urlopen(req, timeout=timeout)
+        resp = open_url_with_session(
+            download_url,
+            session_token=session_token,
+            timeout=timeout,
+            log_fn=log_fn,
+        )
     except urllib.error.HTTPError as e:
         body_sample = b""
         try:

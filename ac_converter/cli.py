@@ -74,7 +74,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("auto", "rtmps", "zip"),
         default="auto",
-        help="Download mode for URLs: auto (ZIP -> RTMPS fallback), rtmps, or zip (default: auto)",
+        help="Download mode for URLs: auto (RTMPS -> ZIP fallback), rtmps, or zip (default: auto)",
     )
     parser.add_argument(
         "--no-export-slides",
